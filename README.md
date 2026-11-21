@@ -24,7 +24,6 @@ Outpost is a desktop app for trustless BTC ↔ XMR atomic swaps over Tor, built 
   - [Project layout](#project-layout)
   - [Technical notes](#technical-notes)
 - [Free Samourai](#free-samourai)
-- [Roadmap](#roadmap)
 - [Donations](#donations)
 - [Contributing](#contributing)
 - [License](#license)
@@ -223,15 +222,6 @@ The GUI passes the paired root seed to the bundled ASB through stdin, so no plai
 ## Free Samourai
 
 Outpost carries on the work of Samourai Wallet, whose developers, Keonne Rodriguez and William Hill, were prosecuted for writing privacy software. Don't forget them. Learn more and support them at [freesamourai.com](https://freesamourai.com) and [billandkeonne.org](https://billandkeonne.org).
-
-## Roadmap
-
-Planned next, in no fixed order:
-
-- **Flatpak** package for Linux (sandboxed, installable from a single file).
-- **Windows `.msi` installer** for managed and enterprise setups (the `.exe` installer is available now).
-- Easier backup and restore of swap state.
-- Newer bundled Tor.
 
 ## Donations
 

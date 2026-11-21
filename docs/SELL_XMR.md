@@ -185,5 +185,3 @@ Whatever you choose, leave network access on, because the app needs Tor, Dojo an
 Treat the ASB wallets as hot wallets. Keep only what you want to sell on the machine, use full-disk encryption, and back up both seeds (see Settings → Wallet).
 
 If the ASB goes offline during a swap, it picks the swap up again when it starts. Timelocks keep running while it is off, so a swap left offline for a long time can end as a refund instead of a sale. Check the Liquidity page after any outage.
-
-A command-line seller for servers is on the roadmap.
