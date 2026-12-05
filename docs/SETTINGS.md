@@ -70,7 +70,7 @@ Whether a node is yours is a property of **the node**, so the **Node Type** row 
 
 | | Public node | Personal node |
 |---|---|---|
-| Daemon Failover | your choice (off by default) | not used: the node is pinned |
+| Daemon Failover | on by default for the app's public nodes; your choice | never: the node is pinned |
 | Trust Daemon | your choice (faster sync) | always on |
 | Other nodes confirm the seller's lock | yes, on mainnet | no: your node is trusted alone |
 
@@ -78,12 +78,12 @@ With **Personal node** the two options beside **Public node options** are greyed
 
 ### Daemon Failover (public nodes)
 
-The app reaches Monero daemons through Tor. When the active daemon fails, the local daemon-pool forwarder can switch to the next healthy daemon instead of waiting through the wallet's reconnect backoff.
+The app reaches Monero daemons through Tor, except a node on this computer or your home network (`localhost`, `127.x`, `10.x`, `172.16.x` to `172.31.x`, `192.168.x`, `169.254.x`, IPv6 local addresses, or a `.local` name), such as the Electrum server on your Dojo box or a Start9: Tor refuses those addresses, so Outpost connects to them directly, and that connection does not leave your network. The same applies to Electrum servers and to **Test connection**. Any other name, even one that points to a private address, still goes through Tor. A Dojo is always reached through Tor; use its onion address. When the active daemon fails, the local daemon-pool forwarder can switch to the next healthy daemon instead of waiting through the wallet's reconnect backoff.
 
-- **Enabled (off by default; you must turn it on):** the selected daemon is first choice; curated daemons are fallbacks. It switches immediately on dial failure, or after roughly a minute of failed health checks. It also switches away from a daemon that lags behind the pool on block height, and away from one that accepts requests but never answers: two requests in a row with no reply for 75 seconds switch to the next healthy daemon, and the stalling one is skipped for ten minutes. It fails back to your daemon when it becomes healthy again (checked every five minutes), unless it stalled recently.
-- **Disabled (default):** the selected daemon is pinned: no other daemon is ever used. If it is down, the wallet waits or errors until it returns; health checks only report.
+- **Enabled (default for the app's public nodes):** the selected daemon is first choice; curated daemons are fallbacks. It switches immediately on dial failure, or after roughly a minute of failed health checks. It also switches away from a daemon that lags behind the pool on block height, and away from one that accepts requests but never answers: two requests in a row with no reply for 75 seconds switch to the next healthy daemon, and the stalling one is skipped for ten minutes. It fails back to your daemon when it becomes healthy again (checked every five minutes), unless it stalled recently.
+- **Disabled:** the selected daemon is pinned: no other daemon is ever used. If it is down, the wallet waits or errors until it returns; health checks only report.
 
-The switch is saved immediately and takes effect the next time the ASB or a swap starts. A curated default is treated no differently from a daemon you added. Failover is opt-in because a fallback daemon sees your wallet's sync pattern; nothing is added next to your daemon unless you enable it.
+The switch is saved immediately and takes effect the next time the ASB or a swap starts. **Your own node never fails over**, whatever the switch says: a node marked as personal, or on this computer or your home network, is always pinned, because a fallback daemon sees your wallet's sync pattern. A node you added but did not mark as personal is also pinned unless you turn failover on. If you never touched the switch, it is on for the app's own public nodes, so a public node that goes down does not stop a swap; turn it off to pin a public node.
 
 ### Trust Daemon (public nodes)
 
@@ -107,7 +107,7 @@ Before a swap releases your side, the Monero node it asks must say the seller's 
 
 ## Bitcoin and Electrum
 
-A saved Electrum server or Monero node that stops answering is reported in the log a short while after the app starts ("Your saved … did not pass a check"). The app never changes your choice for you. Open Settings and use **Test connection** to pick another one.
+The selected Electrum server and Monero node are checked over Tor a short while after the app starts, then every 10 minutes while no swap runs. The check asks only for the chain tip (Electrum) or the node's info (Monero), nothing about your wallet. The log says when one does not answer ("Your saved … did not pass a check", or "… stopped answering") and when it answers again; nothing is logged while nothing changes. When you start a swap while the last check found your server down and failover does not apply, the log says so first. The app never changes your choice for you. Open Settings and use **Test connection** to pick another one.
 
 ### ASB Electrum Server
 
@@ -131,8 +131,10 @@ Besides the packaged list, the app looks for more Electrum servers in the backgr
 
 The app reaches Electrum servers through Tor.
 
-- **Enabled (off by default; you must turn it on):** the selected server is first choice; curated servers are fallbacks. It switches immediately on dial failure, or after roughly a minute of failed health checks. It also switches away from an indexer that lags behind the pool on block tip. It fails back once your server is healthy again (checked every five minutes).
-- **Disabled (default):** the selected server is pinned: your swap wallet and the ASB use exactly that one server and no other. If it is down, the ASB waits or errors until it returns; health checks only report.
+- **Enabled (default for the app's public servers):** the selected server is first choice; curated servers are fallbacks. It switches immediately on dial failure, or after roughly a minute of failed health checks. It also switches away from an indexer that lags behind the pool on block tip. It fails back once your server is healthy again (checked every five minutes).
+- **Disabled:** the selected server is pinned: your swap wallet and the ASB use exactly that one server and no other. If it is down, the ASB waits or errors until it returns; health checks only report.
+
+**Your own server never fails over**, whatever the switch says: a server marked as personal, or on this computer or your home network, is always pinned. A server you added but did not mark as personal is also pinned unless you turn failover on. If you never touched the switch, it is on for the app's own public servers (the packaged list and the ones found through Dojo Bay), so a public server that goes down mid-swap does not stop the swap; turn it off to pin a public server.
 
 The switch is saved immediately and takes effect the next time the ASB or a swap starts. It is independent of Daemon Failover, and all connections still go through Tor. Every Electrum server you connect to sees all of your wallet's addresses, so turning failover on shares them with the curated servers too; with it on, the swap wallet asks the servers in its pool and needs two to agree, so one stalled server can slow a sync (the deposit wait gives up on a stalled sync after 30 seconds).
 
@@ -140,7 +142,7 @@ The switch is saved immediately and takes effect the next time the ASB or a swap
 
 These settings control the offers made by a running ASB:
 
-- **ASB Min BTC / ASB Max BTC** — minimum and maximum BTC quote sizes. The minimum must be at least 0.0005 BTC.
+- **ASB Min BTC / ASB Max BTC** — minimum and maximum BTC quote sizes. The minimum must be at least 0.0005 BTC. When network fees are high, the ASB quotes a higher minimum by itself: a swap pays for its cancel and refund transactions out of its own amount (at most a third of it), so below a certain size setup would refuse it and the buyer's swap would fail. The log line `ASB_QUOTE_MINIMUM_RAISED` shows when that happens; it goes back to your minimum when fees drop.
 - **ASB Rate Fee** — percentage spread added to the market price.
 - **ASB Manual Rate** — optional fixed BTC-per-XMR price. While set, the ticker is bypassed, Rate Fee is inactive, and the manual price is advertised as-is. Leave it empty to track the market plus Rate Fee.
 

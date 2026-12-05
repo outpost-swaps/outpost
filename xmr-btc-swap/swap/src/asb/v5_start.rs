@@ -45,8 +45,14 @@ pub async fn run(
     let rate = Arc::new(Mutex::new(latest_rate));
     let liquidity = Arc::new(Reservations::new());
 
+    let quote_bitcoin_network = crate::protocol_v5::core::bitcoin::Network::from_str(
+        &env_config.bitcoin_network.to_string(),
+    )
+    .context("Failed to convert the Bitcoin network for quotes")?;
     let quote_provider = Arc::new(V5QuoteProvider::new(
         rate.clone(),
+        bitcoin_wallet.clone(),
+        quote_bitcoin_network,
         monero_wallet.clone(),
         liquidity.clone(),
         config.maker.min_buy_btc,

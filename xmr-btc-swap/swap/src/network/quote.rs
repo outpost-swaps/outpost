@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 /// Aligned with upstream's `swap-p2p/src/protocols/quote.rs` (bid-quote/2.0.0):
 /// JSON codec, mandatory refund policy, optional reserve proof. The live maker
 /// fleet rejects bid-quote/1.0.0 (verified 2026-10-10).
-const PROTOCOL: &str = "/comit/xmr/btc/bid-quote/2.0.0";
+pub const PROTOCOL: &str = "/comit/xmr/btc/bid-quote/2.0.0";
 pub type OutEvent = request_response::Event<(), BidQuote>;
 pub type Message = request_response::Message<(), BidQuote>;
 

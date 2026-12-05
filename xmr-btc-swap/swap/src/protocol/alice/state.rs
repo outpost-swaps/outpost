@@ -372,7 +372,7 @@ impl State2 {
             self.B,
             self.tx_cancel_fee,
         );
-        bitcoin::verify_sig(&self.B, &tx_cancel.digest(), &msg.tx_cancel_sig)
+        bitcoin::verify_sig_disallow_high_s(&self.B, &tx_cancel.digest(), &msg.tx_cancel_sig)
             .context("Failed to verify cancel transaction")?;
         let tx_punish = bitcoin::TxPunish::new(
             &tx_cancel,
@@ -380,7 +380,7 @@ impl State2 {
             self.punish_timelock,
             self.tx_punish_fee,
         )?;
-        bitcoin::verify_sig(&self.B, &tx_punish.digest(), &msg.tx_punish_sig)
+        bitcoin::verify_sig_disallow_high_s(&self.B, &tx_punish.digest(), &msg.tx_punish_sig)
             .context("Failed to verify punish transaction")?;
 
         Ok(State3 {

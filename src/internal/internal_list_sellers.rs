@@ -19,6 +19,22 @@ use std::time::Duration;
 /// returning whatever quotes were received.
 const DISCOVERY_DEADLINE: Duration = Duration::from_secs(90);
 
+/// How long the seller list waits for one seller's quote once connected. The swap's own quote
+/// request keeps 60 s; here a seller that connects but never answers held every refresh open
+/// for a full minute (measured 2026-11-23: refreshes ending at 66-79 s). A slow seller missed
+/// once stays in the table for a couple of refreshes (`SellerListMerge`).
+const SELLER_LIST_QUOTE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn seller_list_quote() -> quote::Behaviour {
+    quote::Behaviour::new(
+        vec![(
+            libp2p::StreamProtocol::new(quote::PROTOCOL),
+            request_response::ProtocolSupport::Outbound,
+        )],
+        request_response::Config::default().with_request_timeout(SELLER_LIST_QUOTE_TIMEOUT),
+    )
+}
+
 /// Seller addresses must carry the peer ID so the buyer's swap swarm can dial
 /// them and the GUI can recognize the local ASB.
 fn seller_multiaddr(peer_id: PeerId, address: &Multiaddr) -> Multiaddr {
@@ -43,10 +59,11 @@ pub async fn internal_list_sellers(
     namespace: XmrBtcNamespace,
     tor_socks5_port: u16,
     identity: identity::Keypair,
+    on_quote: &mut (dyn FnMut(&Seller) + '_),
 ) -> Result<Vec<Seller>> {
     let behaviour = Behaviour {
         rendezvous: rendezvous::client::Behaviour::new(identity.clone()),
-        quote: quote::cli(),
+        quote: seller_list_quote(),
         ping: ping::Behaviour::new(ping::Config::new().with_timeout(Duration::from_secs(60))),
     };
     let mut swarm = swarm::cli(identity, tor_socks5_port, behaviour).await?;
@@ -63,7 +80,7 @@ pub async fn internal_list_sellers(
         rendezvous_node_addr,
         namespace,
     );
-    let sellers = event_loop.run(tor_socks5_port).await;
+    let sellers = event_loop.run(tor_socks5_port, on_quote).await;
 
     Ok(sellers)
 }
@@ -75,17 +92,18 @@ pub async fn internal_list_sellers_direct(
     maker_addresses: Vec<Multiaddr>,
     tor_socks5_port: u16,
     identity: identity::Keypair,
+    on_quote: &mut (dyn FnMut(&Seller) + '_),
 ) -> Result<Vec<Seller>> {
     let behaviour = Behaviour {
         rendezvous: rendezvous::client::Behaviour::new(identity.clone()),
-        quote: quote::cli(),
+        quote: seller_list_quote(),
         ping: ping::Behaviour::new(ping::Config::new().with_timeout(Duration::from_secs(60))),
     };
     let mut swarm = swarm::cli(identity, tor_socks5_port, behaviour).await?;
 
     let mut event_loop = EventLoop::new_direct(swarm);
     event_loop.seed_makers(maker_addresses);
-    let sellers = event_loop.run(tor_socks5_port).await;
+    let sellers = event_loop.run(tor_socks5_port, on_quote).await;
 
     Ok(sellers)
 }
@@ -186,6 +204,24 @@ struct QuoteTracker {
 }
 
 impl QuoteTracker {
+    /// Records a quote and returns the seller to show right away. `None` for a peer that was never
+    /// asked (its record is removed, as before) or one with no known address.
+    fn record_quote(&mut self, peer: PeerId, quote: BidQuote) -> Option<Seller> {
+        if self
+            .asb_quote_status
+            .insert(peer, QuoteStatus::Received(Status::Online(quote.clone())))
+            .is_none()
+        {
+            tracing::error!(%peer, "Received bid quote from unexpected peer, this record will be removed!");
+            self.asb_quote_status.remove(&peer);
+            return None;
+        }
+        self.reachable_asb_address.get(&peer).map(|address| Seller {
+            multiaddr: address.clone(),
+            status: Status::Online(quote),
+        })
+    }
+
     /// Sellers whose quote status is settled (online or unreachable), with
     /// their best-known address. Pending entries are dropped — this is what
     /// the hard deadline reports, so unreachable makers can never wedge the
@@ -272,7 +308,9 @@ impl EventLoop {
         }
     }
 
-    async fn run(mut self, proxy_port: u16) -> Vec<Seller> {
+    /// `on_quote` is called with each seller the moment its quote arrives, so the app can show it at
+    /// once instead of after the whole scan (which waits for the slowest seller, up to a minute).
+    async fn run(mut self, proxy_port: u16, on_quote: &mut (dyn FnMut(&Seller) + '_)) -> Vec<Seller> {
         // Both modes need a cap: unreachable makers would otherwise keep
         // Pending entries alive forever. Direct mode has no discovery step to
         // wait on; rendezvous mode still spends most of its budget dialing and
@@ -365,8 +403,16 @@ impl EventLoop {
 
                             for registration in registrations {
                                 let peer = registration.record.peer_id();
+                                let mut usable = 0;
                                 for address in registration.record.addresses() {
                                     tracing::info!(peer_id=%peer, address=%address, "Discovered peer");
+                                    if !reachable_seller_address(address) {
+                                        // A private-network, loopback or link-local address: Tor cannot
+                                        // reach it, and the transport will not dial it directly either.
+                                        tracing::debug!(peer_id=%peer, address=%address, "Skipping a seller address Tor cannot reach");
+                                        continue;
+                                    }
+                                    usable += 1;
 
                                     let address_with_p2p = seller_multiaddr(peer, address);
 
@@ -374,6 +420,9 @@ impl EventLoop {
 
                                     // add all external addresses of that peer to the swarm
                                     self.swarm.add_peer_address(peer, address_with_p2p);
+                                }
+                                if usable == 0 {
+                                    continue; // no address left to reach this seller at
                                 }
 
                                 // request the quote, if we are not connected to the peer it will be dialed automatically
@@ -385,9 +434,8 @@ impl EventLoop {
                                 request_response::Event::Message { peer, message } => {
                                     match message {
                                         request_response::Message::Response { response, .. } => {
-                                            if self.quote_tracker.asb_quote_status.insert(peer, QuoteStatus::Received(Status::Online(response))).is_none() {
-                                                tracing::error!(%peer, "Received bid quote from unexpected peer, this record will be removed!");
-                                                self.quote_tracker.asb_quote_status.remove(&peer);
+                                            if let Some(seller) = self.quote_tracker.record_quote(peer, response) {
+                                                on_quote(&seller);
                                             }
                                         }
                                         request_response::Message::Request { .. } => unreachable!()
@@ -480,10 +528,67 @@ impl From<ping::Event> for OutEvent {
     }
 }
 
+/// Whether a seller's advertised address can be dialed at all: not a private-network, loopback,
+/// link-local or unspecified IP. Through Tor those fail ("Rejecting SOCKS request for anonymous
+/// connection to private address" in Tor's log, 2026-11-27), and with Tor the transport refuses to
+/// dial them directly. Names and onion addresses are kept. The local ASB used for self-swap tests
+/// comes from the known-makers list, not from a rendezvous point.
+pub(crate) fn reachable_seller_address(address: &Multiaddr) -> bool {
+    use libp2p::multiaddr::Protocol;
+    match address.iter().next() {
+        Some(Protocol::Ip4(ip)) => !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast()),
+        Some(Protocol::Ip6(ip)) => {
+            let first = ip.segments()[0];
+            !(ip.is_loopback() || ip.is_unspecified() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80)
+        }
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use swap::network::quote::RefundPolicyWire;
+
+    #[test]
+    fn seller_addresses_tor_cannot_reach_are_skipped() {
+        for unreachable in [
+            "/ip4/192.168.1.20/tcp/9939",
+            "/ip4/10.0.0.5/tcp/9939",
+            "/ip4/172.16.3.4/tcp/9939",
+            "/ip4/127.0.0.1/tcp/9939",
+            "/ip4/169.254.1.1/tcp/9939",
+            "/ip4/0.0.0.0/tcp/9939",
+            "/ip6/::1/tcp/9939",
+            "/ip6/fd00::1/tcp/9939",
+            "/ip6/fe80::1/tcp/9939",
+        ] {
+            assert!(!reachable_seller_address(&unreachable.parse().unwrap()), "{unreachable}");
+        }
+    }
+
+    #[test]
+    fn public_names_and_onion_addresses_are_kept() {
+        for reachable in [
+            "/ip4/45.84.59.237/tcp/9939",
+            "/ip6/2001:db8::1/tcp/9939",
+            "/dns4/seller.example/tcp/9939",
+            "/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:9939",
+        ] {
+            assert!(reachable_seller_address(&reachable.parse().unwrap()), "{reachable}");
+        }
+    }
+
+    #[test]
+    fn a_rendezvous_seller_with_no_usable_address_is_not_asked_for_a_quote() {
+        let source = include_str!("internal_list_sellers.rs");
+        let body = &source[source.find("Event::Discovered { registrations, .. }").unwrap()..];
+        let skip = body.find("if !reachable_seller_address(address)").expect("filter");
+        let add = body.find("self.swarm.add_peer_address(peer, address_with_p2p)").unwrap();
+        let none_left = body.find("if usable == 0 {").expect("no address left");
+        let request = body.find(".quote.send_request(&peer, ())").unwrap();
+        assert!(skip < add && none_left < request);
+    }
     use std::collections::HashMap;
 
     fn online_quote() -> BidQuote {
@@ -510,6 +615,25 @@ mod tests {
 
         let once = seller_multiaddr(peer_id, &seller);
         assert_eq!(once, seller, "the peer ID suffix must not be duplicated");
+    }
+
+    #[test]
+    fn a_quote_is_handed_on_at_once_with_the_sellers_address() {
+        let asked: PeerId = "12D3KooWEMq58eksT5eJPookK5SGVkXaMSYuNMHdorKRoWYLyui8".parse().unwrap();
+        let never_asked: PeerId = "12D3KooWRWKn8xgiGk5fuHVa11yvG87748jYHxvTVhhLM5VEuw5s".parse().unwrap();
+        let address: Multiaddr = "/ip4/127.0.0.1/tcp/5678".parse().unwrap();
+        let mut tracker = QuoteTracker::default();
+        tracker.asb_quote_status.insert(asked, QuoteStatus::Pending);
+        tracker.reachable_asb_address.insert(asked, address.clone());
+
+        let seller = tracker.record_quote(asked, online_quote()).expect("an asked seller is handed on");
+        assert_eq!(seller.multiaddr, address);
+        assert!(matches!(seller.status, Status::Online(_)));
+        // Still part of the final result as well.
+        assert_eq!(tracker.settled_sellers().len(), 1);
+
+        assert!(tracker.record_quote(never_asked, online_quote()).is_none());
+        assert!(!tracker.asb_quote_status.contains_key(&never_asked));
     }
 
     #[test]
@@ -648,7 +772,7 @@ mod direct_tests {
         .map(|address| address.parse().unwrap())
         .collect();
 
-        let sellers = internal_list_sellers_direct(maker_addresses, 9155, identity)
+        let sellers = internal_list_sellers_direct(maker_addresses, 9155, identity, &mut |_| {})
             .await
             .expect("direct seller listing failed");
 

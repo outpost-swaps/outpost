@@ -40,7 +40,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 public class GUISwap extends Application {
     private static final Logger log = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
-    public static final String VERSION = "0.1.0-beta";
+    public static final String VERSION = "0.1.1-beta";
     public static final String TOR_BROWSER_VERSION = "13.0.6";
     public static AtomicBoolean running = new AtomicBoolean(false);
     public static AppSwap appSwap = null;
@@ -48,7 +48,7 @@ public class GUISwap extends Application {
     public static AppPriceTicker appPriceTicker = null;
     public static ExecutorService executorService = Executors.newCachedThreadPool(new HelperThread());
     public static ScheduledExecutorService scheduledExecutorService = Executors.newScheduledThreadPool(32, new HelperThread());
-    public static HsContainer hiddenServiceContainer = null;
+    public static volatile HsContainer hiddenServiceContainer = null;
     private static GUISwap instance = null;
 
     // A single cleanup thread owns shutdown. The close handler, Application.stop()
@@ -87,6 +87,7 @@ public class GUISwap extends Application {
             try {
                 File usageDir = new File(torDir, "whirlpool-clients/tor-whirlpool-" + usage.name().toLowerCase());
                 if (!usageDir.exists()) usageDir.mkdirs();
+                stopLeftoverTor(usageDir);
                 whirlpoolTorClients.put(usage, new NativeTor(usageDir));
             } catch (TorCtlException e) {
                 log.warn("Failed to start Tor instance for {}: {}", usage, e.getMessage());
@@ -94,6 +95,24 @@ public class GUISwap extends Application {
             }
         }
         whirlpoolTorStarted.set(allStarted);
+    }
+
+    /**
+     * A Tor that an earlier run left behind (the app was force-quit or crashed) keeps its binary
+     * busy, and Tor then refuses to start ("tor binary is still in use"), so nothing works until
+     * the computer restarts. Stop it first. Only a process running exactly this folder's tor is
+     * touched, never a system Tor or Tor Browser.
+     */
+    static int stopLeftoverTor(File torDir) {
+        try {
+            int stopped = swap.process.ProcessGraceful.stopStrays(new File(torDir, "tor").getCanonicalPath(), "tor");
+            if (stopped > 0) {
+                System.out.println("[TOR] stopped " + stopped + " Tor process(es) left running by an earlier run");
+            }
+            return stopped;
+        } catch (java.io.IOException e) {
+            return 0;
+        }
     }
 
     public static GUISwap getInstance() {
@@ -116,7 +135,18 @@ public class GUISwap extends Application {
 
         executorService.submit(() -> {
             try {
-                Tor.setDefault(new NativeTor(torDir));
+                stopLeftoverTor(torDir);
+                // Tor's own notice log (TorLogConfig), so a Tor-side failure leaves its reason behind.
+                // If Tor will not start with it, start without it: a missing log must never cost Tor.
+                TorLogConfig.rotate(torDir);
+                try {
+                    Tor.setDefault(new NativeTor(torDir, java.util.Collections.emptyList(),
+                            new org.berndpruenster.netlayer.tor.Torrc(TorLogConfig.overrides(torDir))));
+                } catch (TorCtlException | java.io.IOException withLog) {
+                    log.warn("Tor did not start with its notice log; starting it without the log", withLog);
+                    stopLeftoverTor(torDir);
+                    Tor.setDefault(new NativeTor(torDir));
+                }
             } catch (TorCtlException e) {
                 // Fail closed, but loudly: without Tor, swap discovery and execution
                 // will not work — make that visible instead of a silent spinner.
@@ -173,13 +203,44 @@ public class GUISwap extends Application {
         return appAsb != null && appAsb.getRunningAsb() && !appAsb.getPeerId().isEmpty() && running.get();
     }
 
-    public static void publishHiddenService() {
-        // Creates directory named asb-onion in the directory that the above Tor client is located, and publishes hidden service to Tor network.
+    /**
+     * Whether the profile's network is loaded (it is after the wallet is unlocked or paired). Until then
+     * the ASB's onion address is not published, and Tor counts as connected without it: unlocking itself
+     * waits for Tor.
+     */
+    public static boolean asbNetworkKnown() {
+        String network = HelperProperties.network;
+        return "TESTNET".equalsIgnoreCase(network) || "MAINNET".equalsIgnoreCase(network);
+    }
+
+    /**
+     * Synchronized and idempotent: every page's RunnableStartButtonChecker (one per controller, about five)
+     * calls this while the onion is unpublished, and once the network became known they all published in
+     * the same second; Tor rejected the extras ("Onion Service private key collides with an existing v3
+     * service", 4 at each start with a non-fatal assertion, seen in tor-notice.log 2026-11-27), and two
+     * could race to move the old key.
+     */
+    public static synchronized void publishHiddenService() {
+        if (hiddenServiceContainer != null) {
+            return; // another page's checker published it first
+        }
+        // Creates hiddenservice/asb-onion-<network> in the above Tor client's folder, and publishes the hidden service to the Tor network.
         // This onion address will be the ASB address for people to connect to.
+        // One key, and so one address, per network (AsbOnionKey). The network must be known first:
+        // getParams() reads an unset network as mainnet, which would hand a testnet profile's key to
+        // mainnet. The caller retries until this publishes.
+        if (!asbNetworkKnown()) {
+            return;
+        }
+        boolean testnet = "TESTNET".equalsIgnoreCase(HelperProperties.network);
         try {
             Tor tor = Tor.getDefault();
             if (tor != null) {
-                hiddenServiceContainer = tor.publishHiddenService("asb-onion", AppAsb.ASB_PORT, AppAsb.ASB_PORT);
+                File torDir = new File(AppSwap.getSwapRootDir(), "tor-v" + TOR_BROWSER_VERSION);
+                if (AsbOnionKey.adoptLegacyKey(torDir, testnet)) {
+                    log.info("ASB onion key moved to {} (one key per network from 0.1.1)", AsbOnionKey.name(testnet));
+                }
+                hiddenServiceContainer = tor.publishHiddenService(AsbOnionKey.name(testnet), AppAsb.ASB_PORT, AppAsb.ASB_PORT);
             }
         } catch (IOException | TorCtlException e) {
             e.printStackTrace();

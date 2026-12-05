@@ -274,8 +274,16 @@ fn tls_connector() -> TlsConnector {
     TlsConnector::from(Arc::new(config))
 }
 
-/// Dial one pool member through the Tor SOCKS proxy, terminating TLS for
-/// ssl:// members so local plain-TCP clients can use them.
+/// Whether a pool member is dialed directly instead of through Tor: only a member on this
+/// machine or the user's own network (see `bitcoin_wallet::tor_policy::host_is_local`).
+/// Tor refuses those addresses, so through Tor such a member could never be reached.
+fn dial_directly(host: &str) -> bool {
+    bitcoin_wallet::tor_policy::host_is_local(host.trim_start_matches('[').trim_end_matches(']'))
+}
+
+/// Dial one pool member through the Tor SOCKS proxy (or directly when it is on this
+/// machine or the user's own network), terminating TLS for ssl:// members so local
+/// plain-TCP clients can use them.
 async fn dial_one(tor_socks: &str, url: &str) -> Option<BoxedStream> {
     let (host, port) = daemon_target(url);
     let socks_addr: std::net::SocketAddr = tor_socks
@@ -283,10 +291,16 @@ async fn dial_one(tor_socks: &str, url: &str) -> Option<BoxedStream> {
         .expect("tor socks address must be ip:port");
 
     let dial = async {
-        let stream = Socks5Stream::connect(socks_addr, (host, port))
-            .await
-            .ok()?
-            .into_inner();
+        let stream = if dial_directly(host) {
+            TcpStream::connect((host.trim_start_matches('[').trim_end_matches(']'), port))
+                .await
+                .ok()?
+        } else {
+            Socks5Stream::connect(socks_addr, (host, port))
+                .await
+                .ok()?
+                .into_inner()
+        };
         if !wants_tls(url) {
             return Some(Box::new(stream) as BoxedStream);
         }
@@ -668,6 +682,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
+    use super::dial_directly;
+
+    #[test]
+    fn only_members_on_this_machine_or_the_home_network_are_dialed_directly() {
+        for url in ["http://127.0.0.1:18081", "http://192.168.1.20:18081", "tcp://10.0.0.5:50001",
+                    "http://umbrel.local:18081", "http://[fd12::1]:18081", "http://localhost:18089"] {
+            assert!(dial_directly(super::daemon_target(url).0), "{url}");
+        }
+        for url in ["http://abcdefghijklmnop.onion:18081", "https://node.example.org:18089",
+                    "http://8.8.8.8:18081", "tcp://192.168.1.20.evil.example:50001"] {
+            assert!(!dial_directly(super::daemon_target(url).0), "{url}");
+        }
+    }
+
     use super::*;
 
     #[test]

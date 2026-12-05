@@ -32,6 +32,8 @@ Current release hardening covers Tor-only routing, encrypted secret and swap-sta
 ## Transport and routing
 
 - Tor is required and always on. There is no Tor-off mode or direct clearnet option.
+- Servers on this machine or the user's own network (loopback, private and link-local IPv4, IPv6 unique-local and link-local, and `.local` names) are connected to directly, because Tor refuses those addresses; such connections do not leave the local network. Other names are never resolved or reached outside Tor, even if they point to a private address.
+- The app refuses to look up any host name outside this computer and the home network: such names go to Tor unresolved, and any code that tries a local lookup is stopped and logged.
 - Configured clearnet endpoints are reached through Tor, never directly.
 - Onion Electrum and Monero connections use TCP inside Tor and do not add a separate TLS layer.
 - Clearnet Electrum TLS is handled by the bundled local forwarder, which uses a current rustls stack. Direct `ssl://` Electrum is rejected; use an onion endpoint or the forwarder.

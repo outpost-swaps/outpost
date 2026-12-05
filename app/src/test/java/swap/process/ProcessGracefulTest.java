@@ -131,4 +131,38 @@ public class ProcessGracefulTest {
         }
         throw new AssertionError(count + " processes running " + path + " did not show up in ps");
     }
+
+    /** A Tor left running from a folder with a space in its path (macOS "Application Support") is found by its exact path. */
+    @org.junit.Test
+    public void aLeftoverTorIsFoundByItsExactPath() {
+        String dir = "/tmp/u/Library/Application Support/outpost-swaps/tor-v13.0.6";
+        String ps = "  101 " + dir + "/tor -f " + dir + "/torrc\n"
+                + "  102 /usr/local/bin/tor -f /etc/tor/torrc\n"
+                + "  103 " + dir + "/tor-gencert\n"
+                + "  104 /Applications/Tor Browser.app/Contents/MacOS/Tor/tor\n";
+        org.junit.Assert.assertEquals(java.util.List.of("101"), ProcessGraceful.parsePidsRunning(ps, dir + "/tor"));
+    }
+
+    /** End to end: a process named tor, running from a Tor folder, is really stopped (macOS and Linux). */
+    @org.junit.Test
+    public void aLeftoverTorProcessIsStopped() throws Exception {
+        org.junit.Assume.assumeFalse(System.getProperty("os.name").toLowerCase().contains("win"));
+        // A link named tor to sleep: a copied system program would not run on macOS (its signature is
+        // tied to its place), and the process list shows the link's own path, like a real Tor's.
+        java.nio.file.Path dir = java.nio.file.Path.of(java.nio.file.Files.createTempDirectory("tor dir").toFile().getCanonicalPath());
+        java.nio.file.Path tor = dir.resolve("tor");
+        java.nio.file.Files.createSymbolicLink(tor, java.nio.file.Path.of("/bin/sleep"));
+        Process leftover = new ProcessBuilder(tor.toString(), "300").start();
+        try {
+            Thread.sleep(300);
+            org.junit.Assert.assertTrue("the fake leftover Tor must be running", leftover.isAlive());
+            int stopped = ProcessGraceful.stopStrays(tor.toString(), "tor");
+            org.junit.Assert.assertEquals(1, stopped);
+            org.junit.Assert.assertTrue("the leftover Tor must be gone", leftover.waitFor(10, java.util.concurrent.TimeUnit.SECONDS));
+        } finally {
+            leftover.destroyForcibly();
+            java.nio.file.Files.deleteIfExists(tor);
+            java.nio.file.Files.deleteIfExists(dir);
+        }
+    }
 }

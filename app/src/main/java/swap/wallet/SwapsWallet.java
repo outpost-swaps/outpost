@@ -96,8 +96,10 @@ public class SwapsWallet {
 
         // The wallet root derives the swap-specific BIP84 accounts. Samourai's standard
         // DEPOSIT account also has legacy and wrapped-SegWit address types in darkjar.
-        // mSeed (entropy) is null - mnemonic + passphrase are sufficient for derivation.
-        this.hdWallet = new HD_Wallet(84, mnemonic, params, null, bip39Passphrase);
+        // Keys come from the mnemonic and passphrase alone; the seed bytes (the BIP39 entropy, as Samourai and
+        // Ashigaru pass them) are what Whirlpool hashes into its wallet id. With null there, mixing failed to
+        // start with "Cannot read the array length because "array" is null".
+        this.hdWallet = new HD_Wallet(84, mnemonic, params, seedEntropy(mnemonic), bip39Passphrase);
 
         // Register all accounts (DEPOSIT, PREMIX, POSTMIX, BADBANK, SWAPS_DEPOSIT, SWAPS_REFUNDS, ASB)
         this.walletSupplier = new WalletSupplierImpl(hdWallet, new SwapsWalletStateSupplier());
@@ -203,6 +205,19 @@ public class SwapsWallet {
 
     public HD_Wallet getHdWallet() {
         return hdWallet;
+    }
+
+    /**
+     * The BIP39 entropy of the mnemonic, the seed bytes Whirlpool expects in HD_Wallet. Null only for a mnemonic
+     * that is not valid BIP39, which an opened wallet never has; the keys do not depend on it, only mixing does.
+     */
+    static byte[] seedEntropy(List<String> mnemonic) {
+        try {
+            return org.bitcoinj.crypto.MnemonicCode.INSTANCE.toEntropy(mnemonic);
+        } catch (Exception e) {
+            log.warn("Could not compute the seed entropy; Whirlpool mixing will not start: {}", e.getMessage());
+            return null;
+        }
     }
 
     public WalletSupplierImpl getWalletSupplier() {

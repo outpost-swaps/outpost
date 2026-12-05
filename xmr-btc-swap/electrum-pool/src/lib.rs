@@ -5,7 +5,7 @@ use bdk_electrum::electrum_client::{
 use bitcoin::Transaction;
 use futures::stream::{FuturesUnordered, StreamExt};
 use once_cell::sync::OnceCell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -77,26 +77,87 @@ where
     F: Fn(&C) -> Result<T, Error> + Send + 'static,
     T: Send + 'static,
 {
+    run_watched(client, move |client, _| f(client), deadline, None)
+}
+
+/// When a long call last heard from its server. The call ticks it on every answer; see
+/// [`ElectrumBalancer::call_watched`].
+#[derive(Clone, Debug)]
+pub struct Progress(Arc<AtomicU64>);
+
+impl Progress {
+    fn new() -> Self {
+        Self(Arc::new(AtomicU64::new(now_millis())))
+    }
+
+    /// The server answered something.
+    pub fn tick(&self) {
+        self.0.store(now_millis(), Ordering::SeqCst);
+    }
+
+    fn silent_for(&self) -> Duration {
+        Duration::from_millis(now_millis().saturating_sub(self.0.load(Ordering::SeqCst)))
+    }
+}
+
+/// [`run_with_deadline`], and with `idle` also cut off once the call has gone that long
+/// without a [`Progress::tick`]: a server that answers nothing is given up after `idle`, not
+/// after the whole `deadline`.
+fn run_watched<C, F, T>(
+    client: Arc<C>,
+    f: F,
+    deadline: Duration,
+    idle: Option<Duration>,
+) -> Result<T, Error>
+where
+    C: Send + Sync + 'static,
+    F: Fn(&C, &Progress) -> Result<T, Error> + Send + 'static,
+    T: Send + 'static,
+{
+    let progress = Progress::new();
+    let watched = progress.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("electrum-call".to_string())
         .spawn(move || {
-            let _ = tx.send(f(&client));
+            let _ = tx.send(f(&client, &watched));
         })
         .map_err(|e| Error::IOError(std::io::Error::other(e)))?;
 
-    match rx.recv_timeout(deadline) {
-        Ok(result) => result,
-        Err(RecvTimeoutError::Timeout) => Err(Error::IOError(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!(
-                "Electrum call exceeded the {}s wall-clock deadline",
-                deadline.as_secs()
-            ),
-        ))),
-        Err(RecvTimeoutError::Disconnected) => Err(Error::IOError(std::io::Error::other(
-            "Electrum call thread terminated without returning a result",
-        ))),
+    let started = Instant::now();
+    loop {
+        let left = deadline.saturating_sub(started.elapsed());
+        let wait = match idle {
+            Some(_) => left.min(Duration::from_millis(250)),
+            None => left,
+        };
+        match rx.recv_timeout(wait) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(Error::IOError(std::io::Error::other(
+                    "Electrum call thread terminated without returning a result",
+                )))
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if started.elapsed() >= deadline {
+                    return Err(Error::IOError(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "Electrum call exceeded the {}s wall-clock deadline",
+                            deadline.as_secs()
+                        ),
+                    )));
+                }
+                if let Some(idle) = idle {
+                    if progress.silent_for() >= idle {
+                        return Err(Error::IOError(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("Electrum server answered nothing for {}s", idle.as_secs()),
+                        )));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -125,6 +186,11 @@ where
     /// A non-zero value means the session hung; it is discarded after a
     /// cooldown so a dead channel cannot be reused.
     hung_at: Arc<Vec<AtomicU64>>,
+    /// Per client index: the last connection attempt failed. A dead server is retried on every
+    /// call, so the failure is logged once (and its recovery once), not on every retry.
+    connect_failing: Arc<Vec<AtomicBool>>,
+    /// Per client index: the last call was slow. Logged when it turns slow and when it is fast again.
+    slow: Arc<Vec<AtomicBool>>,
     config: ElectrumBalancerConfig,
     factory: Arc<dyn ElectrumClientFactory<C> + Send + Sync>,
 }
@@ -172,17 +238,17 @@ where
             // timer starts before the connection exists (a 60 s sync went unexplained).
             let started = Instant::now();
             let result = factory.create_client(&url, &config);
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let was_failing = self.connect_failing.get(idx).map(|f| f.swap(result.is_err(), Ordering::SeqCst)).unwrap_or(false);
             match &result {
-                Ok(_) => tracing::info!(
-                    server_url = %url,
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    "Electrum connection established"
-                ),
+                Ok(_) if was_failing => tracing::info!(server_url = %url, elapsed_ms, "Electrum connection established again"),
+                Ok(_) => tracing::info!(server_url = %url, elapsed_ms, "Electrum connection established"),
+                Err(error) if was_failing => tracing::debug!(server_url = %url, elapsed_ms, ?error, "Electrum connection still failing"),
                 Err(error) => warn!(
                     server_url = %url,
-                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    elapsed_ms,
                     ?error,
-                    "Electrum connection failed"
+                    "Electrum connection failed (logged once until it connects again)"
                 ),
             }
             result
@@ -308,6 +374,8 @@ where
             Arc::new(urls.iter().map(|_| AtomicU64::new(0)).collect());
 
         Ok(Self {
+            connect_failing: Arc::new(urls.iter().map(|_| AtomicBool::new(false)).collect()),
+            slow: Arc::new(urls.iter().map(|_| AtomicBool::new(false)).collect()),
             urls,
             clients: Arc::new(RwLock::new(clients)),
             hung_at,
@@ -385,6 +453,33 @@ where
         F: Fn(&C) -> Result<T, Error> + Clone + Send + 'static,
         T: Send + 'static,
     {
+        self.call_sync_watched(kind, move |client, _| f(client), None)
+    }
+
+    /// Like [`Self::call`], for a long call that ticks `Progress` each time the server answers:
+    /// a server that answers nothing for `idle` is dropped and the next one is tried at once,
+    /// instead of after the whole call deadline. A Tor session that went silent held the swap
+    /// wallet sync, and with it "Preparing swap", for the full 150 s (2026-11-24, also 11-14
+    /// and twice on 11-07).
+    pub async fn call_watched<F, T>(&self, kind: &str, idle: Duration, f: F) -> Result<T, Error>
+    where
+        F: Fn(&C, &Progress) -> Result<T, Error> + Send + Sync + Clone + 'static,
+        T: Send + 'static,
+    {
+        let balancer = self.clone();
+        let kind = kind.to_string();
+
+        match spawn_blocking(move || balancer.call_sync_watched(&kind, f, Some(idle))).await {
+            Ok(result) => result.map_err(|multi_error| multi_error.into()),
+            Err(e) => Err(Error::IOError(std::io::Error::other(e.to_string()))),
+        }
+    }
+
+    fn call_sync_watched<F, T>(&self, kind: &str, f: F, idle: Option<Duration>) -> Result<T, MultiError>
+    where
+        F: Fn(&C, &Progress) -> Result<T, Error> + Clone + Send + 'static,
+        T: Send + 'static,
+    {
         const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
         const MAX_BACKOFF: Duration = Duration::from_millis(1500);
 
@@ -425,7 +520,7 @@ where
             };
 
             let start = Instant::now();
-            match run_with_deadline(client.clone(), f.clone(), self.call_deadline()) {
+            match run_watched(client.clone(), f.clone(), self.call_deadline(), idle) {
                 Ok(res) => {
                     trace!(
                         server_url = self.urls[idx],
@@ -440,7 +535,10 @@ where
                         warn!(
                             server_url = self.urls[idx],
                             deadline_seconds = self.config.call_timeout,
-                            "Electrum call exceeded the wall-clock deadline; discarding the session"
+                            idle_seconds = idle.map(|idle| idle.as_secs()),
+                            elapsed_ms = start.elapsed().as_millis() as u64,
+                            error = %err,
+                            "Electrum call timed out; discarding the session and trying the next server"
                         );
                         self.mark_client_hung(idx);
                     } else if is_dead_session_error(&err) {
@@ -551,13 +649,22 @@ where
                             // A quorum call is as slow as its slowest endpoint; say which one
                             // that was, because the pool logged nothing at info level while a
                             // wallet sync took 118 s (2026-11-08).
-                            if started.elapsed() >= SLOW_ENDPOINT_CALL {
-                                warn!(
-                                    endpoint_index = idx,
-                                    elapsed_ms = started.elapsed().as_millis() as u64,
-                                    ok = result.is_ok(),
-                                    "Slow Electrum endpoint call"
-                                );
+                            // Logged when the endpoint turns slow and when it is fast again, not on
+                            // every call (one flaky server wrote 100+ warnings in a swap, 2026-11-30).
+                            let elapsed_ms = started.elapsed().as_millis() as u64;
+                            let server_url = balancer.urls.get(idx).map(String::as_str).unwrap_or("?");
+                            let is_slow = started.elapsed() >= SLOW_ENDPOINT_CALL;
+                            // A quick failure says nothing about speed: it leaves the state as it was.
+                            let was_slow = match balancer.slow.get(idx) {
+                                Some(s) if is_slow || result.is_ok() => s.swap(is_slow, Ordering::SeqCst),
+                                Some(s) => s.load(Ordering::SeqCst),
+                                None => false,
+                            };
+                            match (is_slow, was_slow) {
+                                (true, false) => warn!(endpoint_index = idx, server_url, elapsed_ms, ok = result.is_ok(), "Slow Electrum endpoint call (logged once until it is fast again)"),
+                                (true, true) => debug!(endpoint_index = idx, server_url, elapsed_ms, ok = result.is_ok(), "Slow Electrum endpoint call"),
+                                (false, true) => tracing::info!(endpoint_index = idx, server_url, elapsed_ms, "Electrum endpoint is fast again"),
+                                (false, false) => {}
                             }
                             if let Err(err) = &result {
                                 if is_timeout(err) {
@@ -713,6 +820,8 @@ where
             urls: self.urls.clone(),
             clients: self.clients.clone(),
             hung_at: self.hung_at.clone(),
+            connect_failing: self.connect_failing.clone(),
+            slow: self.slow.clone(),
             config: self.config.clone(),
             factory: self.factory.clone(),
         }
@@ -1730,6 +1839,66 @@ mod tests {
         let after = balancer.clients.read().unwrap()[0].clone();
         assert!(!Arc::ptr_eq(&before, &after), "the dead session was not replaced");
         assert_eq!(balancer.hung_at[0].load(Ordering::SeqCst), 0);
+    }
+
+    async fn watched_balancer(urls: &[&str]) -> ElectrumBalancer<MockElectrumClient> {
+        let factory = Arc::new(MockElectrumClientFactory::new());
+        for url in urls {
+            factory.add_client(MockElectrumClient::new(url.to_string()));
+        }
+        ElectrumBalancer::new_with_config_and_factory(
+            urls.iter().map(|url| url.to_string()).collect(),
+            ElectrumBalancerConfig {
+                // The whole-call cap is far away: only the silence limit can end these calls early.
+                call_timeout: 150,
+                min_retries: 1,
+                ..Default::default()
+            },
+            factory,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_is_dropped_after_the_silence_limit_and_the_next_one_answers() {
+        // 2026-11-24: the first server answered nothing and the swap wallet sync waited the
+        // whole 150 s call cap before trying the second.
+        let balancer = watched_balancer(&["mock://silent", "mock://good"]).await;
+        let started = Instant::now();
+
+        let answered_by = balancer
+            .call_watched("sync_wallet", Duration::from_secs(1), |client, _progress| {
+                if client.url == "mock://silent" {
+                    std::thread::sleep(Duration::from_secs(10));
+                }
+                Ok(client.url.clone())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(answered_by, "mock://good");
+        assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
+        assert!(balancer.client_recently_hung(0), "the silent session must be put aside");
+    }
+
+    #[tokio::test]
+    async fn a_call_that_keeps_answering_may_run_past_the_silence_limit() {
+        let balancer = watched_balancer(&["mock://slow-but-alive", "mock://other"]).await;
+
+        let answered_by = balancer
+            .call_watched("sync_wallet", Duration::from_secs(1), |client, progress| {
+                // 2.5 s in all, never more than 0.25 s without an answer.
+                for _ in 0..10 {
+                    std::thread::sleep(Duration::from_millis(250));
+                    progress.tick();
+                }
+                Ok(client.url.clone())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(answered_by, "mock://slow-but-alive");
     }
 
     #[test]

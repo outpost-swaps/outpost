@@ -96,6 +96,24 @@ public class MixingService {
         swap.gui.GUISwap.executorService.submit(mixingService::start0);
     }
 
+    /**
+     * Starts mixing when Auto Tx0 is on and a Dojo is set. Mixing is tied to the ASB's lifecycle (it mixes the
+     * ASB's coins; AppAsb.stop disables it): it starts beside the ASB, so its Tor connections open while the ASB
+     * initializes instead of after. Best-effort: it must never affect the ASB itself.
+     */
+    public static void enableIfAutoTx0() {
+        try {
+            if (!swap.helper.HelperProperties.isAutoTx0()) return;
+            String dojoUrl = swap.helper.HelperProperties.dojoUrl;
+            swap.wallet.SwapsWallet swapsWallet = swap.wallet.SwapsWallet.getInstance();
+            if (dojoUrl == null || dojoUrl.isEmpty() || swapsWallet == null || swap.gui.GUISwap.appSwap == null) return;
+            enable(swapsWallet.getHdWallet(), swap.gui.GUISwap.appSwap.getParams(), dojoUrl,
+                    swap.helper.HelperProperties.dojoApiKey);
+        } catch (Throwable e) {
+            log.warn("Could not start mixing: {}", e.getMessage());
+        }
+    }
+
     /** Stops mixing (if running/starting) — safe to call even if never started. */
     public static synchronized void disable() {
         if (instance != null) {
@@ -118,6 +136,7 @@ public class MixingService {
         // non-thread-safe darkjar object, not just a clean NPE.
         WhirlpoolWallet ww = null;
         try {
+            appLog(swap.model.LogType.INFO, "[MIXING] Starting Whirlpool: opening its Tor connections...");
             swap.gui.GUISwap.startWhirlpoolTorClients();
             ww = open();
             ww.open();
@@ -134,9 +153,12 @@ public class MixingService {
                 available.set(true);
             }
             log.info("MixingService started");
+            appLog(swap.model.LogType.SUCCESS, "[MIXING] Whirlpool connected.");
         } catch (Exception e) {
             available.set(false);
             log.warn("Whirlpool mixing unavailable: {}", e.getMessage());
+            appLog(swap.model.LogType.WARN, "[MIXING] Whirlpool could not start (" + e.getMessage()
+                    + "). Swaps and the ASB are not affected.");
             if (ww != null) {
                 try {
                     ww.close();
@@ -150,8 +172,20 @@ public class MixingService {
     }
 
     private synchronized void stop() {
+        boolean wasRunning = available.get();
         stopRequested.set(true);
         doStop();
+        if (wasRunning) appLog(swap.model.LogType.INFO, "[MIXING] Whirlpool stopped.");
+    }
+
+    /** A line in the app's log (and the dev log). Never throws: mixing must not affect anything else. */
+    private static void appLog(swap.model.LogType type, String message) {
+        try {
+            swap.gui.controller.MainController controller = swap.gui.controller.MainController.getInstance();
+            if (controller != null) controller.printSwapLogLn(type, message, false);
+        } catch (Throwable ignored) {
+            // the app log is a convenience here
+        }
     }
 
     private synchronized void doStop() {
@@ -315,7 +349,7 @@ public class MixingService {
 
     /**
      * Prefers the pool matching the user's configured pool size (SettingsController,
-     * e.g. "0.01btc", matched by denomination — pool IDs aren't a reliable match target).
+     * e.g. "0.025btc", matched by denomination — pool IDs aren't a reliable match target).
      * Falls back to the largest eligible pool when unset/unmatched (maximizes anonymity
      * set for the given balance). Package-private + pure (no static state) for testing.
      */

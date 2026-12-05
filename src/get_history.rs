@@ -272,7 +272,9 @@ pub async extern "system" fn Java_swap_lib_AppSwap_getHistory(
                 };
                 let (status, btc_lock_txid, xmr_lock_txid) = match state {
                     BobV5::Started { .. } => ("SAFELY_ABORTED".to_string(), None, None),
-                    BobV5::ExecutionSetupDone { .. } => ("SETUP_COMPLETE".to_string(), None, None),
+                    // Setup done, lock never signed (declined or timed-out confirmation): nothing to
+                    // resume, so not offered to auto-resume (it showed "Swap failed" at the next start).
+                    BobV5::ExecutionSetupDone { .. } => ("SAFELY_ABORTED".to_string(), None, None),
                     BobV5::BtcLockReadyToPublish { state3, .. }
                     | BobV5::BtcLocked { state3, .. } => (
                         "BTC_LOCKED".to_string(),
@@ -354,7 +356,9 @@ pub async extern "system" fn Java_swap_lib_AppSwap_getHistory(
 
     swaps_final.sort_by(|left, right| right.date.cmp(&left.date));
 
-    let result = GetHistoryResponse { swaps: swaps_final };
+    let sellers = seller_addresses(&db, &swaps_final).await;
+    let amounts = swap_amounts(&db, &swaps_final, &data_dir.join("logs")).await;
+    let result = GetHistoryResponse { swaps: swaps_final, sellers, amounts };
     match serde_json::to_string(&result) {
         Ok(response_json) => match env.new_string(response_json) {
             Ok(response) => response.into_inner(),
@@ -379,3 +383,149 @@ fn empty_history(env: &JNIEnv<'_>) -> jstring {
         Err(_) => std::ptr::null_mut(),
     }
 }
+
+/// Each swap's amounts where they are known. Older-protocol swaps keep every state, and the setup
+/// and lock states hold both amounts. A finished v5 swap keeps only its last state, so its amounts
+/// come from its log: "V5_BOB_AMOUNTS_AGREED" (BTC and XMR, logged from 0.1.1) or, for older v5
+/// swaps, "V5_BOB_AMOUNT_DETERMINED" (BTC only). Swaps with neither are left out.
+async fn swap_amounts(
+    db: &swap::database::SqliteDatabase,
+    swaps: &[SwapData],
+    logs_dir: &std::path::Path,
+) -> std::collections::HashMap<String, crate::model::get_history_response::SwapAmount> {
+    use crate::model::get_history_response::SwapAmount;
+    let mut amounts = std::collections::HashMap::new();
+    for swap in swaps {
+        let Ok(swap_id) = uuid::Uuid::parse_str(&swap.swap_id) else {
+            continue;
+        };
+        let mut found: Option<SwapAmount> = None;
+        if let Ok(states) = db.get_all_states(swap_id).await {
+            for state in states {
+                let amount = match state {
+                    State::Bob(BobState::SwapSetupCompleted(state2)) => {
+                        Some(SwapAmount { btc_sats: state2.btc_amount().to_sat(), xmr_pico: state2.xmr_amount().as_piconero() })
+                    }
+                    State::Bob(BobState::BtcLockSigned { state3, .. })
+                    | State::Bob(BobState::BtcLocked { state3, .. })
+                    | State::Bob(BobState::XmrLockProofReceived { state: state3, .. }) => {
+                        Some(SwapAmount { btc_sats: state3.btc_amount().to_sat(), xmr_pico: state3.xmr_amount().as_piconero() })
+                    }
+                    State::Bob(BobState::Started { btc_amount, .. }) => Some(SwapAmount { btc_sats: btc_amount.to_sat(), xmr_pico: 0 }),
+                    _ => None,
+                };
+                // A state with both amounts wins over one with the BTC amount only.
+                if let Some(amount) = amount {
+                    if found.map_or(true, |known| known.xmr_pico == 0 && amount.xmr_pico > 0) {
+                        found = Some(amount);
+                    }
+                }
+            }
+        }
+        if found.map_or(true, |known| known.xmr_pico == 0) {
+            if let Ok(log) = std::fs::read_to_string(logs_dir.join(format!("swap-{}.log", swap.swap_id))) {
+                if let Some(from_log) = amounts_from_log(&log) {
+                    if found.map_or(true, |known| from_log.xmr_pico > 0 || known.btc_sats == 0) {
+                        found = Some(from_log);
+                    }
+                }
+            }
+        }
+        if let Some(amount) = found.filter(|amount| amount.btc_sats > 0) {
+            amounts.insert(swap.swap_id.clone(), amount);
+        }
+    }
+    amounts
+}
+
+/// The amounts in a v5 buy log: the agreed line if present, else the determined BTC amount.
+fn amounts_from_log(log: &str) -> Option<crate::model::get_history_response::SwapAmount> {
+    use crate::model::get_history_response::SwapAmount;
+    let mut btc_only = None;
+    for line in log.lines() {
+        if !line.contains("V5_BOB_AMOUNT") {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let fields = &value["fields"];
+        match fields["message"].as_str() {
+            Some("V5_BOB_AMOUNTS_AGREED") => {
+                let btc_sats = fields["btc_sats"].as_u64().unwrap_or(0);
+                if btc_sats > 0 {
+                    return Some(SwapAmount { btc_sats, xmr_pico: fields["xmr_pico"].as_u64().unwrap_or(0) });
+                }
+            }
+            Some("V5_BOB_AMOUNT_DETERMINED") => {
+                // "0.00099757 BTC"
+                let text = fields["amount"].as_str().unwrap_or("");
+                let number = text.split_whitespace().next().unwrap_or("");
+                if let Ok(amount) = ::bitcoin::Amount::from_str_in(number, ::bitcoin::Denomination::Bitcoin) {
+                    btc_only = Some(SwapAmount { btc_sats: amount.to_sat(), xmr_pico: 0 });
+                }
+            }
+            _ => {}
+        }
+    }
+    btc_only
+}
+
+/// Each swap's seller as one address: the address it was dialled at, with its peer id. A swap
+/// without a peer record (an orphan row) is left out; one without an address shows the peer id.
+async fn seller_addresses(
+    db: &swap::database::SqliteDatabase,
+    swaps: &[SwapData],
+) -> std::collections::HashMap<String, String> {
+    let mut sellers = std::collections::HashMap::new();
+    for swap in swaps {
+        let Ok(swap_id) = uuid::Uuid::parse_str(&swap.swap_id) else {
+            continue;
+        };
+        let Ok(peer_id) = db.get_peer_id(swap_id).await else {
+            continue;
+        };
+        let address = db
+            .get_addresses(peer_id)
+            .await
+            .ok()
+            .and_then(|addresses| addresses.into_iter().next());
+        sellers.insert(swap.swap_id.clone(), seller_address(address.as_ref().map(|a| a.to_string()), &peer_id.to_string()));
+    }
+    sellers
+}
+
+/// The address to show for a seller: its dialled address with "/p2p/<peer id>" (added when the
+/// stored address does not carry it), or just "/p2p/<peer id>" when no address is stored.
+fn seller_address(address: Option<String>, peer_id: &str) -> String {
+    match address {
+        Some(address) if address.contains("/p2p/") => address,
+        Some(address) => format!("{}/p2p/{}", address.trim_end_matches('/'), peer_id),
+        None => format!("/p2p/{}", peer_id),
+    }
+}
+
+#[cfg(test)]
+mod seller_address_tests {
+    use super::seller_address;
+
+    #[test]
+    fn the_seller_is_shown_with_its_peer_id() {
+        assert_eq!(seller_address(Some("/dns4/a.example/tcp/9939".into()), "12D3KooW"), "/dns4/a.example/tcp/9939/p2p/12D3KooW");
+        assert_eq!(seller_address(Some("/onion3/abc:9939/p2p/12D3KooW".into()), "12D3KooW"), "/onion3/abc:9939/p2p/12D3KooW");
+        assert_eq!(seller_address(None, "12D3KooW"), "/p2p/12D3KooW");
+    }
+
+    #[test]
+    fn amounts_are_read_from_a_v5_log() {
+        use super::amounts_from_log;
+        let old = r#"{"fields":{"message":"V5_BOB_AMOUNT_DETERMINED","swap_id":"x","amount":"0.00099757 BTC"}}"#;
+        let agreed = r#"{"fields":{"message":"V5_BOB_AMOUNTS_AGREED","swap_id":"x","btc_sats":99757,"xmr_pico":121582521621}}"#;
+        let only_btc = amounts_from_log(old).unwrap();
+        assert_eq!((only_btc.btc_sats, only_btc.xmr_pico), (99757, 0));
+        let both = amounts_from_log(&format!("{old}\n{agreed}")).unwrap();
+        assert_eq!((both.btc_sats, both.xmr_pico), (99757, 121582521621));
+        assert!(amounts_from_log("{\"fields\":{\"message\":\"V5_BOB_LOCK_PUBLISHED\"}}").is_none());
+    }
+}
+

@@ -113,7 +113,7 @@ public class AppAsb implements App {
         List<String> directElectrumUrls = appSwap.getDirectElectrumPoolUrls();
         System.out.println("[ASB] electrum pool urls=" + directElectrumUrls
                 + " saved=" + appSwap.getElectrumServer()
-                + " failover=" + swap.helper.HelperProperties.isElectrumFailoverInEffect()
+                + " failover=" + (GUISwap.appSwap != null && GUISwap.appSwap.isElectrumFailoverInEffect())
                 + " curated=" + appSwap.getElectrumServers().size());
         String asbElectrumUrl = directElectrumUrls.isEmpty()
                 ? appSwap.getSafeElectrumEndpoint(appSwap.getElectrumServer())
@@ -249,6 +249,8 @@ public class AppAsb implements App {
             HelperProperties.setProperty(HelperProperties.KEY_PID_ASB, process.pid() + "");
             this.processAsb = new ProcessAsb(process);
             MainController.getInstance().printSwapLogLn(LogType.INFO, "[ASB] Initializing...", false);
+            // Whirlpool's own Tor connections take a minute or two: open them while the ASB initializes.
+            swap.mixing.MixingService.enableIfAutoTx0();
         } catch (IOException e) {
             throw new RuntimeException(e);
         }

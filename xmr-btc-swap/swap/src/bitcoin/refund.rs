@@ -4,7 +4,6 @@ use crate::bitcoin::{
     TooManyInputs, Transaction, TxCancel,
 };
 use crate::{bitcoin, monero};
-use ::bitcoin::secp256k1::ecdsa;
 use ::bitcoin::sighash::SighashCache;
 use ::bitcoin::{EcdsaSighashType, ScriptBuf, Txid};
 use crate::bitcoin::Sighash;
@@ -123,8 +122,8 @@ impl TxRefund {
         let sigs = match input.witness.iter().collect::<Vec<_>>().as_slice() {
             [sig_1, sig_2, _script] => [sig_1, sig_2]
                 .iter()
-                .map(|sig| ecdsa::Signature::from_der(&sig[..sig.len() - 1]).map(|sig| Signature::from_bytes(sig.serialize_compact()).expect("valid compact signature")))
-                .collect::<std::result::Result<Vec<_>, _>>(),
+                .map(|sig| crate::bitcoin::witness_signature(sig))
+                .collect::<Result<Vec<_>>>(),
             [] => bail!(EmptyWitnessStack),
             [witnesses @ ..] => bail!(NotThreeWitnesses(witnesses.len())),
         }?;

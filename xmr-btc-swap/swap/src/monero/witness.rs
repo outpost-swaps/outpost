@@ -129,24 +129,37 @@ impl Witnesses {
         )
     }
 
-    /// Checks every candidate at once and keeps `wanted` of them: the ones that passed, in the
-    /// order given, then (only if too few passed) the ones that did not. A node that did not pass
-    /// is kept as a last resort rather than dropped, because dropping it would weaken the check;
-    /// it then makes the verification wait until it can answer (an unreachable witness is never
-    /// skipped). The caller decides whether too few working witnesses is fatal.
+    /// Checks every candidate at once and keeps `wanted` of them: the first ones to pass, then
+    /// (only if too few passed) the ones that did not. It returns as soon as `wanted` have passed,
+    /// without waiting for the rest: one dead node used to hold every swap start for the whole
+    /// `timeout` (mainnet 2026-12-04: about 48 s for an onion address Tor could not find, while two
+    /// nodes had already answered). The app shuffles the candidates, so answering first is no
+    /// worse a choice than list order. A node that did not pass is kept as a last resort rather
+    /// than dropped, because dropping it would weaken the check; it then makes the verification
+    /// wait until it can answer (an unreachable witness is never skipped). The caller decides
+    /// whether too few working witnesses is fatal.
     pub async fn choose(candidates: Vec<Arc<dyn LockWitness>>, wanted: usize, timeout: Duration) -> Chosen {
-        let outcomes = futures::future::join_all(candidates.iter().map(|candidate| async move {
-            match tokio::time::timeout(timeout, candidate.preflight()).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(error)) => Err(format!("{error:#}")),
-                Err(_) => Err(format!("no answer within {timeout:?}")),
-            }
-        }))
-        .await;
+        use futures::stream::{FuturesUnordered, StreamExt};
+        let mut checks: FuturesUnordered<_> = candidates
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| async move {
+                let outcome = match tokio::time::timeout(timeout, candidate.preflight()).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => Err(format!("{error:#}")),
+                    Err(_) => Err(format!("no answer within {timeout:?}")),
+                };
+                (index, outcome)
+            })
+            .collect();
         let mut working = Vec::new();
         let mut not_working = Vec::new();
         let mut failed = Vec::new();
-        for (candidate, outcome) in candidates.into_iter().zip(outcomes) {
+        while working.len() < wanted {
+            let Some((index, outcome)) = checks.next().await else {
+                break;
+            };
+            let candidate = candidates[index].clone();
             match outcome {
                 Ok(()) => working.push(candidate),
                 Err(reason) => {
@@ -155,6 +168,7 @@ impl Witnesses {
                 }
             }
         }
+        drop(checks);
         let working_count = working.len().min(wanted);
         let members = working.into_iter().chain(not_working).take(wanted).collect();
         Chosen {
@@ -501,11 +515,31 @@ mod tests {
     }
 
     fn choose(candidates: Vec<Arc<dyn LockWitness>>, wanted: usize) -> Chosen {
+        choose_within(candidates, wanted, Duration::from_millis(100))
+    }
+
+    fn choose_within(candidates: Vec<Arc<dyn LockWitness>>, wanted: usize, timeout: Duration) -> Chosen {
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap()
-            .block_on(Witnesses::choose(candidates, wanted, Duration::from_millis(100)))
+            .block_on(Witnesses::choose(candidates, wanted, timeout))
+    }
+
+    /// Mainnet 2026-12-04: one onion node Tor could not find held the swap start for about 48 s
+    /// although two nodes had already passed.
+    #[test]
+    fn a_dead_candidate_does_not_hold_the_start_once_enough_have_passed() {
+        let started = std::time::Instant::now();
+        let chosen = choose_within(
+            vec![Fake::new("dead", Behaviour::Hangs), Fake::new("b", Behaviour::Valid), Fake::new("c", Behaviour::Valid)],
+            2,
+            Duration::from_secs(60),
+        );
+        assert!(started.elapsed() < Duration::from_secs(5), "waited {:?}", started.elapsed());
+        assert_eq!(chosen.witnesses.names(), vec!["b", "c"]);
+        assert!(chosen.is_complete());
+        assert!(chosen.failed.is_empty(), "a node still being checked is not reported as failed");
     }
 
     #[test]
@@ -534,9 +568,10 @@ mod tests {
 
     #[test]
     fn a_candidate_that_never_answers_counts_as_failed() {
-        let chosen = choose(vec![Fake::new("a", Behaviour::Hangs), Fake::new("b", Behaviour::Valid)], 1);
-        assert_eq!(chosen.witnesses.names(), vec!["b"]);
-        assert!(chosen.is_complete());
+        // Two wanted, one working: the check has to wait for the hanging one, which then fails.
+        let chosen = choose(vec![Fake::new("a", Behaviour::Hangs), Fake::new("b", Behaviour::Valid)], 2);
+        assert_eq!(chosen.working, 1);
+        assert_eq!(chosen.witnesses.names(), vec!["b", "a"]);
         assert!(chosen.failed[0].1.contains("no answer"));
     }
 

@@ -39,6 +39,10 @@ pub struct Behaviour {
     /// Tracks the current backoff state for each peer.
     backoff: BackoffTracker,
 
+    /// When the current connection to each peer was established. The backoff is reset only for a
+    /// connection that stayed up [`HEALTHY_CONNECTION`]; see [`connection_was_healthy`].
+    connected_since: HashMap<PeerId, tokio::time::Instant>,
+
     /// A queue of events to be sent to the swarm.
     to_swarm: VecDeque<ToSwarm<Event, Void>>,
 
@@ -61,6 +65,7 @@ impl Behaviour {
             to_swarm: VecDeque::new(),
             name,
             refresh: Trigger::new(),
+            connected_since: HashMap::default(),
         }
     }
 
@@ -183,6 +188,14 @@ pub enum Event {
     },
 }
 
+/// How long a connection must stay up to count as a success that resets the redial backoff.
+pub(crate) const HEALTHY_CONNECTION: Duration = Duration::from_secs(30);
+
+/// Whether a connection that lasted `lived` (None: we never saw it established) resets the backoff.
+pub(crate) fn connection_was_healthy(lived: Option<Duration>) -> bool {
+    lived.is_some_and(|lived| lived >= HEALTHY_CONNECTION)
+}
+
 impl NetworkBehaviour for Behaviour {
     type ConnectionHandler = libp2p::swarm::dummy::ConnectionHandler;
     type ToSwarm = Event;
@@ -209,6 +222,15 @@ impl NetworkBehaviour for Behaviour {
             {
                 tracing::trace!(peer = %event.peer_id, "Connection closed. We will schedule a redial for this peer.");
 
+                // A connection that held starts the backoff afresh; one the peer dropped at once
+                // counts as a failure, so the backoff keeps growing to its cap.
+                let lived = self
+                    .connected_since
+                    .remove(&event.peer_id)
+                    .map(|since| since.elapsed());
+                if connection_was_healthy(lived) {
+                    self.backoff.reset(&event.peer_id);
+                }
                 // Increment the backoff for the peer because we lost the connection.
                 self.backoff.increment(&event.peer_id);
 
@@ -250,10 +272,17 @@ impl NetworkBehaviour for Behaviour {
             _ => None,
         };
 
-        // If we successfully connected to a peer, reset the backoff state for the peer
+        // Note when we connected. The backoff is reset when the connection closes, and only if it
+        // held (see `connection_was_healthy`). Resetting here made a peer that accepts and then
+        // drops every connection (a seller listed as a rendezvous point did) redialled every few
+        // seconds for as long as the ASB ran: 384 dials of p2p.myexchange.cash in the testnet
+        // ASB log, about one every 4 s (2026-11-15 and 11-23). Ashigaru Desktop patch 0007
+        // (AD-37) fixes the same thing.
         match event {
             FromSwarm::ConnectionEstablished(e) if self.peers.contains(&e.peer_id) => {
-                self.backoff.reset(&e.peer_id);
+                self.connected_since
+                    .entry(e.peer_id)
+                    .or_insert_with(tokio::time::Instant::now);
             }
             _ => {}
         }
@@ -461,4 +490,79 @@ mod tests {
             }
         }
     }
+
+    fn established(peer: PeerId, endpoint: &libp2p::core::ConnectedPoint) -> FromSwarm<'_> {
+        FromSwarm::ConnectionEstablished(libp2p::swarm::behaviour::ConnectionEstablished {
+            peer_id: peer,
+            connection_id: ConnectionId::new_unchecked(1),
+            endpoint,
+            failed_addresses: &[],
+            other_established: 0,
+        })
+    }
+
+    fn closed(peer: PeerId, endpoint: &libp2p::core::ConnectedPoint) -> FromSwarm<'_> {
+        FromSwarm::ConnectionClosed(libp2p::swarm::behaviour::ConnectionClosed {
+            peer_id: peer,
+            connection_id: ConnectionId::new_unchecked(1),
+            endpoint,
+            cause: None,
+            remaining_established: 0,
+        })
+    }
+
+    fn endpoint() -> libp2p::core::ConnectedPoint {
+        libp2p::core::ConnectedPoint::Dialer {
+            address: "/dns4/rendezvous.example/tcp/443".parse().unwrap(),
+            role_override: libp2p::core::Endpoint::Dialer,
+            port_use: libp2p::core::transport::PortUse::Reuse,
+        }
+    }
+
+    #[test]
+    fn only_a_connection_that_held_counts_as_healthy() {
+        assert!(!connection_was_healthy(None));
+        assert!(!connection_was_healthy(Some(Duration::from_secs(1))));
+        assert!(!connection_was_healthy(Some(HEALTHY_CONNECTION - Duration::from_millis(1))));
+        assert!(connection_was_healthy(Some(HEALTHY_CONNECTION)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_drops_every_connection_at_once_is_redialled_ever_more_slowly() {
+        let mut behaviour = Behaviour::new("test", Duration::from_secs(1), Duration::from_secs(60));
+        let peer = identity::Keypair::generate_ed25519().public().to_peer_id();
+        behaviour.add_peer(peer);
+        let endpoint = endpoint();
+
+        let mut intervals = Vec::new();
+        for _ in 0..12 {
+            behaviour.on_swarm_event(established(peer, &endpoint));
+            tokio::time::advance(Duration::from_secs(1)).await;
+            behaviour.on_swarm_event(closed(peer, &endpoint));
+            intervals.push(behaviour.backoff.get(&peer).current_interval);
+        }
+
+        assert!(intervals.windows(2).all(|w| w[1] >= w[0]), "{intervals:?}");
+        assert_eq!(*intervals.last().unwrap(), Duration::from_secs(60), "{intervals:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_held_starts_the_backoff_afresh() {
+        let mut behaviour = Behaviour::new("test", Duration::from_secs(1), Duration::from_secs(60));
+        let peer = identity::Keypair::generate_ed25519().public().to_peer_id();
+        behaviour.add_peer(peer);
+        let endpoint = endpoint();
+        for _ in 0..12 {
+            behaviour.on_swarm_event(established(peer, &endpoint));
+            behaviour.on_swarm_event(closed(peer, &endpoint));
+        }
+        assert_eq!(behaviour.backoff.get(&peer).current_interval, Duration::from_secs(60));
+
+        behaviour.on_swarm_event(established(peer, &endpoint));
+        tokio::time::advance(HEALTHY_CONNECTION).await;
+        behaviour.on_swarm_event(closed(peer, &endpoint));
+
+        assert!(behaviour.backoff.get(&peer).current_interval < Duration::from_secs(5));
+    }
+
 }

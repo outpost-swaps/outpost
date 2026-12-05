@@ -40,8 +40,66 @@ fn balance_for_quote(
     }
 }
 
+/// The minimum a quote offers once the fees are known (Eigenwallet #1251): setup pays for the
+/// refund path out of the swap amount, so at a high fee rate the configured minimum may be an
+/// amount setup would reject.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum QuoteMinimum {
+    /// Setup accepts this amount (the configured minimum, or more when fees are high).
+    Amount(crate::protocol_v5::core::bitcoin::Amount),
+    /// No amount up to the maximum can pay for its refund path at this fee rate.
+    Nothing,
+}
+
+/// The configured minimum, raised if setup would reject it at `fee_rate`. Without a fee rate
+/// the configured minimum is kept: setup cannot run without one either, and a quote that
+/// fails would only drop the seller from the list.
+pub(crate) fn quote_minimum(
+    configured_min: crate::protocol_v5::core::bitcoin::Amount,
+    max_quantity: crate::protocol_v5::core::bitcoin::Amount,
+    fee_rate: Result<crate::protocol_v5::core::bitcoin::SwapFeeRate>,
+    network: crate::protocol_v5::core::bitcoin::Network,
+) -> QuoteMinimum {
+    let rate = match fee_rate {
+        Ok(rate) => rate,
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "ASB_QUOTE_FEE_RATE_UNKNOWN: quoting the configured minimum");
+            return QuoteMinimum::Amount(configured_min);
+        }
+    };
+    let multiplier = match crate::protocol_v5::core::bitcoin::RedeemFeeMultiplier::try_from(REDEEM_FEE_MULTIPLIER) {
+        Ok(multiplier) => multiplier,
+        Err(_) => return QuoteMinimum::Amount(configured_min),
+    };
+    match crate::protocol_v5::machine::common::minimum_swap_amount(
+        configured_min..=max_quantity,
+        rust_decimal::Decimal::ZERO,
+        rate,
+        multiplier,
+        network,
+    ) {
+        Some(minimum) => {
+            if minimum > configured_min {
+                tracing::info!(configured = %configured_min, quoted = %minimum, fee_rate_sat_per_kvb = rate.0,
+                    "ASB_QUOTE_MINIMUM_RAISED: at this fee rate a smaller swap cannot pay for its refund path");
+            }
+            QuoteMinimum::Amount(minimum)
+        }
+        None => {
+            tracing::warn!(fee_rate_sat_per_kvb = rate.0, maximum = %max_quantity,
+                "ASB_QUOTE_FEES_TOO_HIGH: no swap up to the maximum can pay for its refund path at this fee rate");
+            QuoteMinimum::Nothing
+        }
+    }
+}
+
+/// The redeem fee multiplier the seller advertises at setup (`V5SnapshotProvider`).
+const REDEEM_FEE_MULTIPLIER: u32 = 200;
+
 pub struct V5QuoteProvider {
     rate: Arc<Mutex<RateSource>>,
+    bitcoin_wallet: Arc<crate::bitcoin::Wallet>,
+    bitcoin_network: crate::protocol_v5::core::bitcoin::Network,
     monero_wallet: Arc<crate::monero::Wallet>,
     liquidity: Arc<Reservations>,
     min_buy: Amount,
@@ -53,6 +111,8 @@ pub struct V5QuoteProvider {
 impl V5QuoteProvider {
     pub fn new(
         rate: Arc<Mutex<RateSource>>,
+        bitcoin_wallet: Arc<crate::bitcoin::Wallet>,
+        bitcoin_network: crate::protocol_v5::core::bitcoin::Network,
         monero_wallet: Arc<crate::monero::Wallet>,
         liquidity: Arc<Reservations>,
         min_buy: Amount,
@@ -60,6 +120,8 @@ impl V5QuoteProvider {
     ) -> Self {
         Self {
             rate,
+            bitcoin_wallet,
+            bitcoin_network,
             monero_wallet,
             liquidity,
             min_buy,
@@ -152,11 +214,25 @@ impl crate::protocol_v5::event_loop::MakerQuoteProvider for V5QuoteProvider {
             crate::protocol_v5::core::bitcoin::Amount::from_sat(self.max_buy.to_sat())
         };
 
+        // The same fee rate setup proposes (`V5SnapshotProvider::snapshot`).
+        let fee_rate = async {
+            let estimate = self.bitcoin_wallet.swap_fee_rate().await?;
+            crate::protocol_v5::core::bitcoin::SwapFeeRate::from_estimate(estimate)
+        }
+        .await;
+        let min_quantity = match quote_minimum(
+            crate::protocol_v5::core::bitcoin::Amount::from_sat(self.min_buy.to_sat()),
+            max_quantity,
+            fee_rate,
+            self.bitcoin_network,
+        ) {
+            QuoteMinimum::Amount(minimum) => minimum,
+            QuoteMinimum::Nothing => return Ok(Self::zero_quote(price)),
+        };
+
         Ok(BidQuote {
             price,
-            min_quantity: crate::protocol_v5::core::bitcoin::Amount::from_sat(
-                self.min_buy.to_sat(),
-            ),
+            min_quantity,
             max_quantity,
             refund_policy: RefundPolicyWire::FullRefund,
             reserve_proof: None,
@@ -384,3 +460,37 @@ mod quote_balance_tests {
         assert!(balance_for_quote(failing(), None, Instant::now(), Duration::from_secs(600)).is_err());
     }
 }
+
+#[cfg(test)]
+mod quote_minimum_tests {
+    use super::{quote_minimum, QuoteMinimum};
+    use crate::protocol_v5::core::bitcoin::{Amount, Network, SwapFeeRate};
+
+    const MIN: Amount = Amount::from_sat(50_000);
+    const MAX: Amount = Amount::from_sat(10_000_000);
+
+    #[test]
+    fn normal_fees_keep_the_configured_minimum() {
+        assert_eq!(quote_minimum(MIN, MAX, Ok(SwapFeeRate(5_000)), Network::Regtest), QuoteMinimum::Amount(MIN));
+    }
+
+    #[test]
+    fn high_fees_raise_the_minimum_to_what_setup_accepts() {
+        let QuoteMinimum::Amount(raised) = quote_minimum(MIN, MAX, Ok(SwapFeeRate(150_000)), Network::Regtest) else {
+            panic!("a raised minimum was expected");
+        };
+        assert!(raised > MIN && raised <= MAX, "{}", raised);
+    }
+
+    #[test]
+    fn nothing_is_offered_when_even_the_maximum_cannot_pay() {
+        let max = Amount::from_sat(60_000);
+        assert_eq!(quote_minimum(MIN, max, Ok(SwapFeeRate(150_000)), Network::Regtest), QuoteMinimum::Nothing);
+    }
+
+    #[test]
+    fn without_a_fee_rate_the_configured_minimum_is_kept() {
+        assert_eq!(quote_minimum(MIN, MAX, Err(anyhow::anyhow!("Dojo unreachable")), Network::Regtest), QuoteMinimum::Amount(MIN));
+    }
+}
+

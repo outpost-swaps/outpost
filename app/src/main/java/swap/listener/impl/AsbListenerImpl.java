@@ -43,17 +43,9 @@ public class AsbListenerImpl implements AsbListener {
 
         liquidityController.setupAsb(data, unlockedXmrBalance, lockedXmrBalance);
 
-        // Mixing is tied to the ASB's own lifecycle, not general wallet setup - it only
-        // ever makes sense to run while the ASB is actually up (see MixingService's
-        // decoupling invariant: this is best-effort and must never affect the ASB itself).
-        if (swap.helper.HelperProperties.isAutoTx0()) {
-            String dojoUrl = swap.helper.HelperProperties.dojoUrl;
-            swap.wallet.SwapsWallet swapsWallet = swap.wallet.SwapsWallet.getInstance();
-            if (dojoUrl != null && !dojoUrl.isEmpty() && swapsWallet != null) {
-                swap.mixing.MixingService.enable(swapsWallet.getHdWallet(), GUISwap.appSwap.getParams(),
-                        dojoUrl, swap.helper.HelperProperties.dojoApiKey);
-            }
-        }
+        // Mixing already started beside the ASB (AppAsb, "[ASB] Initializing..."); this only retries it if that
+        // attempt failed. A no-op while it runs or is starting.
+        swap.mixing.MixingService.enableIfAutoTx0();
     }
 
     @Override

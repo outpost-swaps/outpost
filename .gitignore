@@ -18,3 +18,6 @@ swaps.json
 # build output of the vendored library (Gradle rebuilds it)
 /libs/darkjar/build/
 /build/
+
+# Tor jars built by scripts/prepare/tor/fetch-tor.sh from the Tor Expert Bundle
+/app/tor-jars/

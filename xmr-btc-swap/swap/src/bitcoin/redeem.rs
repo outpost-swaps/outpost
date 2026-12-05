@@ -9,7 +9,6 @@ use ::bitcoin::Txid;
 use ::bitcoin::hashes::Hash;
 use anyhow::{bail, Context, Result};
 use miniscript::Descriptor;
-use bitcoin::secp256k1::ecdsa;
 use bitcoin::sighash::SighashCache;
 use bitcoin::{EcdsaSighashType, Script};
 use ecdsa_fun::adaptor::{Adaptor, HashTranscript};
@@ -117,8 +116,8 @@ impl TxRedeem {
         let sigs = match input.witness.iter().collect::<Vec<_>>().as_slice() {
             [sig_1, sig_2, _script] => [sig_1, sig_2]
                 .iter()
-                .map(|sig| ecdsa::Signature::from_der(&sig[..sig.len() - 1]).map(|sig| Signature::from_bytes(sig.serialize_compact()).expect("valid compact signature")))
-                .collect::<std::result::Result<Vec<_>, _>>(),
+                .map(|sig| crate::bitcoin::witness_signature(sig))
+                .collect::<Result<Vec<_>>>(),
             [] => bail!(EmptyWitnessStack),
             [witnesses @ ..] => bail!(NotThreeWitnesses(witnesses.len())),
         }?;

@@ -121,6 +121,12 @@ pub trait BitcoinWallet: Send + Sync {
 
     async fn status_of_script(&self, tx: &dyn Watchable) -> Result<ScriptStatus>;
 
+    /// The latest Bitcoin block height known, for messages that name a block. None when unknown
+    /// (the default, and test wallets).
+    fn latest_block_height(&self) -> Option<u32> {
+        None
+    }
+
     async fn get_raw_transaction(
         &self,
         txid: Txid,

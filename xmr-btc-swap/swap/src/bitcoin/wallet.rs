@@ -471,10 +471,8 @@ where
         self.max_giveable_v5_with_lock_fee_at_least(Amount::ZERO).await
     }
 
-    /// Like [`Self::max_giveable_v5`], but reserves at least `min_lock_fee` for the lock. Used
-    /// when the seller's rate is already known (an accepted retry, matrix S-01): the buyer must
-    /// then pay the lock fee that rate implies (`v5_lock_fee_for_seller_rate`), and reserving
-    /// only our own fee left a whole-balance swap short ("Insufficient funds", 2026-11-11).
+    /// Like [`Self::max_giveable_v5`], but reserves at least `min_lock_fee` for the lock (the v5 buyer
+    /// passes zero: its lock fee no longer depends on the seller's rate).
     #[cfg(feature = "protocol-v5")]
     pub async fn max_giveable_v5_with_lock_fee_at_least(&self, min_lock_fee: Amount) -> Result<Amount> {
         let locking_script_size =
@@ -492,38 +490,35 @@ where
         ))
     }
 
-    /// Match the v5 maker's integer-sat/vB fee rounding.
-    ///
-    /// Alice derives her lock-floor rate as
-    /// `ceil(ceil(advertised_sat_per_vb) * 1.25)`, then multiplies by the
-    /// 485-WU v5 lock. Bob's legacy fractional-rate estimate at 1 sat/vB
-    /// reserves 154 sats, while this formula reserves 243; the 89-sat gap
-    /// makes `bob_make_psbt` fail input selection.
+    /// The v5 lock fee (owner's rule, 2026-11-30): the paired Dojo's next-block estimate at 99% confidence
+    /// (`target_block` 2), in whole sat/vB, times the v5 lock weight, and never below the 500 sats an Eigenwallet
+    /// maker accepts. No multiplier and no second estimate: until 2026-11-30 this took the higher of the 99%
+    /// and 99.9% estimates and added 1.25x (mainnet swap 9eb1d760 paid 5 sat/vB with the 99% estimate at 4).
+    /// The lock is fresh and only needs to confirm; the timelocks count from its confirmation.
     #[cfg(feature = "protocol-v5")]
     async fn estimate_v5_lock_policy_fee(&self) -> Result<Amount> {
-        let target_two = self
+        let rate = self
             .inner
             .fee_rate_at(self.target_block as u32)
             .await?;
-        let target_one = self.inner.fee_rate_at(1).await?;
-        let rate = if target_two > target_one {
-            target_two
-        } else {
-            target_one
-        };
         let sats_per_vb = rate.to_sat_per_vb_ceil();
-        let buffered_sats_per_vb = (sats_per_vb as f64
-            * f64::from(crate::bitcoin::LOCK_REDEEM_FEE_RATE_MULTIPLIER))
-        .ceil() as u64;
-        let buffered_rate = bitcoin::FeeRate::from_sat_per_vb(buffered_sats_per_vb)
-            .context("Failed to compute v5 lock fee rate")?;
-        let policy_fee = buffered_rate
+        let whole_rate = bitcoin::FeeRate::from_sat_per_vb(sats_per_vb)
+            .context("Failed to compute the v5 lock fee rate")?;
+        let policy_fee = whole_rate
             .checked_mul_by_weight(crate::protocol_v5::core::bitcoin::TxLock::weight())
             .context("Failed to compute v5 lock fee")?;
-        Ok(v5_lock_fee_for_any_maker(policy_fee))
+        let lock_fee = v5_lock_fee_for_any_maker(policy_fee);
+        tracing::info!(
+            next_block_99_sat_per_vb = sats_per_vb,
+            rate_fee_sats = policy_fee.to_sat(),
+            lock_fee_sats = lock_fee.to_sat(),
+            "V5_BOB_LOCK_FEE_RATE"
+        );
+        Ok(lock_fee)
     }
 
-    /// The single lock-fee policy shared by `max_giveable` and swap setup.
+    /// The legacy (pre-v5) lock-fee policy shared by `max_giveable` and the legacy setup. The app's
+    /// v5 buyer uses [`Self::estimate_v5_lock_policy_fee`].
     ///
     /// `docs/FEES.md`: max(local target-2, local target-1) × 1.25. Computing
     /// this in more than one place is what produced the 153-vs-243 reserve
@@ -915,19 +910,6 @@ impl EstimateFeeRate for TargetAwareFeeRate {
 pub const V5_LOCK_FEE_MIN_FOR_ANY_MAKER: Amount =
     Amount::from_sat(bitcoin_wallet::MIN_ABSOLUTE_TX_FEE_SATS / 2);
 
-/// The lock fee a seller's advertised rate (Message1, sat/kvB) forces on the buyer. Mirrors the v5
-/// Bob machine exactly (`protocol-v5/swap-machine/src/bob/mod.rs`, `alice_lock_fee`): the rate in
-/// whole sat/vB rounded up, times 1.25 rounded up, times the v5 lock weight.
-#[cfg(feature = "protocol-v5")]
-pub fn v5_lock_fee_for_seller_rate(rate_sat_per_kvb: u64) -> Result<Amount> {
-    let seller_rate = bitcoin::FeeRate::from_sat_per_kwu(rate_sat_per_kvb / 4);
-    let buffered = bitcoin::FeeRate::from_sat_per_vb((seller_rate.to_sat_per_vb_ceil() as f64 * 1.25).ceil() as u64)
-        .context("Failed to compute the seller-derived lock fee rate")?;
-    buffered
-        .checked_mul_by_weight(crate::protocol_v5::core::bitcoin::TxLock::weight())
-        .context("Failed to compute the seller-derived lock fee")
-}
-
 /// Our Dojo-based lock fee, lifted to [`V5_LOCK_FEE_MIN_FOR_ANY_MAKER`] when below it.
 pub fn v5_lock_fee_for_any_maker(policy_fee: Amount) -> Amount {
     policy_fee.max(V5_LOCK_FEE_MIN_FOR_ANY_MAKER)
@@ -1035,31 +1017,10 @@ mod tests {
         let wallet = WalletBuilder::new(100_000).with_fees(1.0, 1000).build();
         let max_giveable = wallet.max_giveable_v5().await.unwrap();
 
-        // 1 sat/vB × 1.25 on the v5 lock is 243 sats, below what an Eigenwallet maker
+        // 1 sat/vB on the v5 lock is 122 sats, below what an Eigenwallet maker
         // accepts, so the reserve is the 500-sat cross-client minimum (§457). It still
         // reserves exactly the lock fee: no change output, nothing left short.
         assert_eq!(max_giveable.to_sat(), 99_500);
-    }
-
-    /// hermes-v5's 6,132 sat/kvB: ceil(6.132) = 7, x1.25 = 8.75 -> 9 sat/vB, x 485 WU = 1,092 sats,
-    /// the fee that left the accepted retry 592 sats short (0.00810592 needed of 0.00810000).
-    #[test]
-    fn the_seller_rate_forces_the_lock_fee_the_bob_machine_uses() {
-        assert_eq!(v5_lock_fee_for_seller_rate(6_132).unwrap().to_sat(), 1_092);
-        assert_eq!(v5_lock_fee_for_seller_rate(1_000).unwrap().to_sat(), 243);
-    }
-
-    #[tokio::test]
-    async fn an_accepted_seller_rate_is_reserved_so_the_whole_balance_fits() {
-        let wallet = WalletBuilder::new(810_000).with_fees(1.0, 1000).build();
-        let plain = wallet.max_giveable_v5().await.unwrap();
-        let reserved = wallet
-            .max_giveable_v5_with_lock_fee_at_least(v5_lock_fee_for_seller_rate(6_132).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(plain.to_sat(), 809_500); // the amount that failed live
-        assert_eq!(reserved.to_sat(), 810_000 - 1_092);
-        assert_eq!(reserved + v5_lock_fee_for_seller_rate(6_132).unwrap(), Amount::from_sat(810_000));
     }
 
     /// Against floors computed by UNMODIFIED Eigenwallet 5.0.2 (protocol-v5/conformance/
@@ -1075,13 +1036,18 @@ mod tests {
         let floors = vectors["lock_floors"].as_array().unwrap();
         assert_eq!(floors.len(), 28);
         for case in floors {
+            // When our Dojo's next-block rate is the seller's own estimate (sat/kvB in the vectors), the lock we
+            // build (that rate in whole sat/vB x the lock weight, at least 500 sats) meets the floor their maker
+            // enforces (half its estimate, never below 500).
             let rate = case["rate"].as_u64().unwrap();
             let floor = case["lock_floor"].as_u64().unwrap();
-            let lowest = v5_lock_fee_for_seller_rate(rate)
+            let ours = bitcoin::FeeRate::from_sat_per_kwu(rate / 4).to_sat_per_vb_ceil();
+            let ours = bitcoin::FeeRate::from_sat_per_vb(ours)
                 .unwrap()
-                .max(V5_LOCK_FEE_MIN_FOR_ANY_MAKER)
-                .to_sat();
-            assert!(lowest >= floor, "{case}: our lowest lock fee {lowest} < their floor {floor}");
+                .checked_mul_by_weight(crate::protocol_v5::core::bitcoin::TxLock::weight())
+                .unwrap();
+            let lowest = v5_lock_fee_for_any_maker(ours).to_sat();
+            assert!(lowest >= floor, "{case}: our lock fee {lowest} < their floor {floor}");
         }
     }
 

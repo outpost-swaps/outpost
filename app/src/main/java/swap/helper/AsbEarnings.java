@@ -84,6 +84,18 @@ public final class AsbEarnings {
         return new Entry(swaps.optLong(swapId, 0), 0);
     }
 
+    /** Each recorded swap's figures by swap id (empty if none). */
+    public Map<String, Entry> entries() {
+        Map<String, Entry> entries = new java.util.HashMap<>();
+        JSONObject swaps = root.optJSONObject(SWAPS);
+        if (swaps != null) {
+            for (String key : swaps.keySet()) {
+                entries.put(key, read(swaps, key));
+            }
+        }
+        return entries;
+    }
+
     public long totalSatoshis() {
         JSONObject swaps = root.optJSONObject(SWAPS);
         if (swaps == null) {

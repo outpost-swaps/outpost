@@ -32,6 +32,16 @@ pub enum RefundPolicyWire {
     },
 }
 
+impl RefundPolicyWire {
+    /// The share of the swap amount that goes into the anti-spam deposit; zero for a full refund.
+    pub fn anti_spam_deposit_ratio(&self) -> Decimal {
+        match self {
+            RefundPolicyWire::FullRefund => Decimal::ZERO,
+            RefundPolicyWire::PartialRefund { anti_spam_deposit_ratio } => *anti_spam_deposit_ratio,
+        }
+    }
+}
+
 impl From<RefundPolicy> for RefundPolicyWire {
     fn from(policy: RefundPolicy) -> Self {
         if policy.anti_spam_deposit_ratio == Decimal::ONE {
@@ -123,11 +133,16 @@ pub fn alice(metrics: Option<RequestResponseMetrics>) -> Behaviour {
 /// The CLI is always dialing and only supports outbound connections, i.e.
 /// requesting quotes.
 pub fn bob() -> Behaviour {
+    bob_with_timeout(crate::defaults::QUOTE_REQUEST_TIMEOUT)
+}
+
+/// [`bob`] with its own request timeout: a buyer about to swap gives up on a quote sooner than
+/// [`crate::defaults::QUOTE_REQUEST_TIMEOUT`] and asks again over a new connection.
+pub fn bob_with_timeout(timeout: std::time::Duration) -> Behaviour {
     Metered::new(
         request_response::json::Behaviour::new(
             vec![(StreamProtocol::new(PROTOCOL), ProtocolSupport::Outbound)],
-            request_response::Config::default()
-                .with_request_timeout(crate::defaults::QUOTE_REQUEST_TIMEOUT),
+            request_response::Config::default().with_request_timeout(timeout),
         ),
         PROTOCOL,
         None,

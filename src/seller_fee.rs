@@ -146,13 +146,13 @@ mod tests {
         assert!(raised.validate_rate(SwapFeeRate(6747)).is_err());
     }
 
-    /// Source check (the buy path needs Tor): an accepted retry reserves the lock fee the seller's
-    /// rate forces, or a whole-balance swap comes up short ("Insufficient funds", 2026-11-11).
+    /// Source check (the buy path needs Tor): the lock fee no longer depends on the seller's rate, so
+    /// the reserve is the plain v5 one; an accepted seller rate still raises the presigned-fee limits.
     #[test]
-    fn the_buy_path_reserves_the_seller_lock_fee_on_an_accepted_retry() {
+    fn the_buy_path_reserves_our_own_lock_fee_and_raises_limits_on_an_accepted_retry() {
         let buy = include_str!("buy_xmr_v5.rs");
-        assert!(buy.contains("v5_lock_fee_for_seller_rate(rate)"));
-        assert!(buy.contains("let max_givable = || bitcoin_wallet.max_giveable_v5_with_lock_fee_at_least(min_lock_fee);"));
+        assert!(!buy.contains("v5_lock_fee_for_seller_rate"));
+        assert!(buy.contains("let max_givable = || bitcoin_wallet.max_giveable_v5();"));
         assert!(buy.contains("with_accepted_seller_rate(value, accepted_seller_fee_rate)"));
     }
 }

@@ -6,6 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const DOJO_CONFIRMATION_POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// Longest one Dojo confirmation check (chain view plus merkle proof) may take.
+const DOJO_CONFIRMATION_CHECK_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often a long wait for confirmations says it is still waiting, and what it sees.
+const STILL_WAITING_LOG_EVERY: Duration = Duration::from_secs(600);
 
 /// An object that can estimate fee rates and minimum relay fees.
 pub trait EstimateFeeRate {
@@ -198,14 +202,37 @@ impl Subscription {
         };
         let mut interval = tokio::time::interval(DOJO_CONFIRMATION_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let started = std::time::Instant::now();
+        let mut said_at = started;
 
         loop {
             tokio::select! {
                 result = &mut electrum => return result,
                 _ = interval.tick() => {
-                    match dojo.tx_chain_view(&self.txid.to_string()).await {
-                        Ok(view) => {
-                            if dojo_claim_is_proven(self.txid, view, independent_target, self.inclusion.as_ref()).await {
+                    // A silent wait hid a stalled confirmation feed for 20+ minutes (mainnet swap
+                    // 9eb1d760, 2026-11-30): say every 10 minutes what each source reports.
+                    if said_at.elapsed() >= STILL_WAITING_LOG_EVERY {
+                        said_at = std::time::Instant::now();
+                        tracing::info!(
+                            %self.txid,
+                            electrum_status = ?*self.receiver.borrow(),
+                            target = independent_target,
+                            waited_secs = started.elapsed().as_secs(),
+                            "Still waiting for the Bitcoin transaction to confirm"
+                        );
+                    }
+                    // Bounded, so a stuck check cannot freeze this loop (the Electrum branch
+                    // above keeps running meanwhile).
+                    let check = async {
+                        let view = dojo.tx_chain_view(&self.txid.to_string()).await?;
+                        anyhow::Ok((view, dojo_claim_is_proven(self.txid, view, independent_target, self.inclusion.as_ref()).await))
+                    };
+                    let checked = tokio::time::timeout(DOJO_CONFIRMATION_CHECK_TIMEOUT, check)
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer within {} s", DOJO_CONFIRMATION_CHECK_TIMEOUT.as_secs())));
+                    match checked {
+                        Ok((view, proven)) => {
+                            if proven {
                                 tracing::warn!(
                                     %self.txid,
                                     confirmations = view.confirmations,

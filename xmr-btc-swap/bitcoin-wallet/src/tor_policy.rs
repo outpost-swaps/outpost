@@ -1,26 +1,52 @@
-//! One rule for every Rust HTTP client: a destination that is not on this
-//! machine is only reached through Tor. A missing Tor port is an error, never
-//! "connect directly".
+//! One rule for every Rust client: a destination that is not on this machine or
+//! the user's own network is only reached through Tor. A missing Tor port is an
+//! error, never "connect directly".
 
 use anyhow::{bail, Result};
+use std::net::IpAddr;
 use url::Url;
 
-/// Whether `url` points at this machine (a local service or a test server).
+/// Whether an IP address is on this machine or the user's own network: loopback,
+/// the private IPv4 ranges (10/8, 172.16/12, 192.168/16), IPv4 link-local
+/// (169.254/16), IPv6 unique-local (fc00::/7) and IPv6 link-local (fe80::/10).
+/// Tor refuses these addresses, so a server there can only be reached directly,
+/// and such a connection never leaves the user's network.
+pub fn ip_is_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Whether a host (an IP literal without brackets, or a name) is on this machine or
+/// the user's own network. Names count only as `localhost` or a multicast-DNS
+/// `*.local` name (how Umbrel and Start9 boxes are reached); any other name goes
+/// through Tor even if it would resolve to a private address.
+pub fn host_is_local(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return ip_is_local(ip);
+    }
+    let lower = host.to_ascii_lowercase();
+    lower.len() > ".local".len() && lower.ends_with(".local")
+}
+
+/// Whether `url` points at this machine or the user's own network.
 pub fn url_is_local(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Domain(domain)) => {
             // Non-special schemes such as `tcp://` keep an IP literal as a
-            // "domain" string, so parse it (brackets stripped for IPv6).
-            let host = domain.trim_start_matches('[').trim_end_matches(']');
-            if host.eq_ignore_ascii_case("localhost") {
-                return true;
-            }
-            host.parse::<std::net::IpAddr>()
-                .map(|ip| ip.is_loopback())
-                .unwrap_or(false)
+            // "domain" string (brackets kept for IPv6), so strip and parse it.
+            host_is_local(domain.trim_start_matches('[').trim_end_matches(']'))
         }
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv4(ip)) => ip_is_local(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => ip_is_local(IpAddr::V6(ip)),
         None => false,
     }
 }
@@ -78,6 +104,34 @@ mod tests {
         assert!(url_is_local(&url("tcp://localhost:50001")));
         assert!(url_is_local(&url("tcp://[::1]:50001")));
         assert!(!url_is_local(&url("tcp://abcdefghijklmnop.onion:50001")));
+    }
+
+    /// A server on the user's own network (an Umbrel or Start9 box, a node on the LAN) is
+    /// reached directly: Tor refuses private addresses, so through Tor it could never work,
+    /// and the connection never leaves the user's network.
+    #[test]
+    fn home_network_addresses_are_local() {
+        for host in [
+            "10.0.0.5", "10.255.255.255", "172.16.0.1", "172.31.255.254", "192.168.1.20",
+            "169.254.10.10", "[fd12:3456:789a::1]", "[fe80::1]", "umbrel.local", "Start9.LOCAL",
+        ] {
+            assert!(url_is_local(&url(&format!("tcp://{host}:50001"))), "{host}");
+            assert!(url_is_local(&url(&format!("http://{host}:18081/"))), "{host}");
+            assert_eq!(socks_proxy_for(9050, &url(&format!("http://{host}:18081/"))).unwrap(), None, "{host}");
+            assert!(host_is_local(host.trim_start_matches('[').trim_end_matches(']')), "{host}");
+        }
+    }
+
+    #[test]
+    fn public_and_lookalike_addresses_are_not_local() {
+        for host in [
+            "8.8.8.8", "172.15.0.1", "172.32.0.1", "11.0.0.1", "100.64.0.1", "192.169.0.1",
+            "[2001:db8::1]", "192.168.1.20.evil.example", "umbrel.local.evil.example",
+            "local", "evil-local", "abcdefghijklmnop.onion",
+        ] {
+            assert!(!url_is_local(&url(&format!("tcp://{host}:50001"))), "{host}");
+            assert!(!url_is_local(&url(&format!("http://{host}:18081/"))), "{host}");
+        }
     }
 
     #[test]

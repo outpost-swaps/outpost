@@ -3,7 +3,6 @@ package swap.gui.controller.pages;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotEquals;
 
 public class HistoryControllerStatusTest {
 
@@ -50,21 +49,19 @@ public class HistoryControllerStatusTest {
     /** A seller kept the deposit: shown as such, counted, and never resumed. */
     @Test
     public void aKeptDepositIsShownAsPartiallyRefunded() {
-        assertEquals("Partially refunded", HistoryController.prettifySwapStatus("PARTIALLY_REFUNDED"));
-        assertNotEquals("Refunded", HistoryController.prettifySwapStatus("PARTIALLY_REFUNDED"));
+        assertEquals("PARTIALLY_REFUNDED", HistoryController.prettifySwapStatus("PARTIALLY_REFUNDED"));
         assertEquals(swap.model.SwapData.Status.PARTIALLY_REFUNDED,
                 swap.model.SwapData.Status.valueOf("PARTIALLY_REFUNDED"));
         org.junit.Assert.assertTrue(HistoryController.isNonResumableStatus("PARTIALLY_REFUNDED"));
         org.junit.Assert.assertFalse(HistoryController.isNonResumableStatus("REFUND_PENDING"));
     }
 
+    /** Every buyer status shows the engine's name, so the column reads one way (no half-reworded mix). */
     @Test
-    public void pendingRefundIsNotShownAsCompletedOrCancelled() {
-        assertEquals("BTC locked", HistoryController.prettifySwapStatus("BTC_LOCKED"));
-        assertEquals("Refund pending", HistoryController.prettifySwapStatus("REFUND_PENDING"));
-        assertNotEquals("Refunded", HistoryController.prettifySwapStatus("REFUND_PENDING"));
-        assertNotEquals("Cancelled", HistoryController.prettifySwapStatus("REFUND_PENDING"));
-        assertEquals("Refunded", HistoryController.prettifySwapStatus("REFUNDED"));
-        assertEquals("Cancelled", HistoryController.prettifySwapStatus("CANCELLED"));
+    public void buyerStatusesShowTheEngineNames() {
+        for (String status : new String[] {"BTC_LOCKED", "XMR_LOCKED", "REFUND_PENDING", "REFUNDED", "PARTIALLY_REFUNDED",
+                "CANCELLED", "XMR_REDEEMED", "PUNISHED", "SAFELY_ABORTED"}) {
+            assertEquals(status, HistoryController.prettifySwapStatus(status));
+        }
     }
 }

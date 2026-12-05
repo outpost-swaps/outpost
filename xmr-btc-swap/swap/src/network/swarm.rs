@@ -5,11 +5,32 @@ use crate::seed::Seed;
 use crate::{asb, bitcoin, cli, env, tor};
 use anyhow::{bail, Result};
 use libp2p::connection_limits::ConnectionLimits;
+use libp2p::core::muxing::StreamMuxerBox;
+use libp2p::core::transport::Boxed;
 use libp2p::swarm::NetworkBehaviour;
-use libp2p::SwarmBuilder;
 use libp2p::{identity, Multiaddr, PeerId, Swarm};
 use std::fmt::Debug;
 use std::time::Duration;
+
+/// Builds a swarm on our own transport without `SwarmBuilder`.
+///
+/// libp2p 0.54's `SwarmBuilder::build()` wraps every transport in a fixed 10 s
+/// `TransportTimeout`. That silently overrode the 20 s timeout our transports set in
+/// `network::transport::authenticate_and_multiplex`: an onion dial through Tor needs
+/// 2-8 s to open the circuit and then the noise/yamux handshake on top, so every onion
+/// address (rendezvous points and sellers) failed with "Timeout has been reached" at
+/// exactly 10 s, although Tor reached them. Both transports carry their own timeout.
+fn build<T>(identity: &identity::Keypair, transport: Boxed<(PeerId, StreamMuxerBox)>, behaviour: T) -> Swarm<T>
+where
+    T: NetworkBehaviour,
+{
+    Swarm::new(
+        transport,
+        behaviour,
+        identity.public().to_peer_id(),
+        libp2p::swarm::Config::with_tokio_executor().with_idle_connection_timeout(Duration::MAX),
+    )
+}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn asb<LR>(
@@ -65,12 +86,7 @@ where
 
     let transport = asb::transport::new(&identity, maybe_tor_socks5_port)?;
 
-    let mut swarm = SwarmBuilder::with_existing_identity(identity)
-        .with_tokio()
-        .with_other_transport(|_| transport)?
-        .with_behaviour(|_| behaviour)?
-        .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::MAX))
-        .build();
+    let mut swarm = build(&identity, transport, behaviour);
 
     for addr in rendezvous_addrs {
         let peer_id = addr
@@ -97,12 +113,7 @@ where
     }
 
     let transport = asb::transport::new(&identity, Some(tor_socks5_port))?;
-    let mut swarm = SwarmBuilder::with_existing_identity(identity)
-        .with_tokio()
-        .with_other_transport(|_| transport)?
-        .with_behaviour(|_| behaviour)?
-        .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::MAX))
-        .build();
+    let mut swarm = build(&identity, transport, behaviour);
 
     for addr in rendezvous_addrs {
         let peer_id = addr
@@ -129,12 +140,51 @@ where
 
     let transport = cli::transport::new(&identity, maybe_tor_socks5_port)?;
 
-    let swarm = SwarmBuilder::with_existing_identity(identity)
-        .with_tokio()
-        .with_other_transport(|_| transport)?
-        .with_behaviour(|_| behaviour)?
-        .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::MAX))
-        .build();
+    let swarm = build(&identity, transport, behaviour);
 
     Ok(swarm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build;
+    use futures::StreamExt;
+    use libp2p::core::muxing::StreamMuxerBox;
+    use libp2p::core::transport::memory::MemoryTransport;
+    use libp2p::core::Transport;
+    use libp2p::swarm::{dummy, SwarmEvent};
+    use libp2p::{identity, Multiaddr, PeerId};
+    use std::time::Duration;
+
+    /// A dial that takes 11 s must end with the transport's own result, not the 10 s
+    /// timeout `SwarmBuilder::build()` used to add on top (which broke every onion dial).
+    /// Real time on purpose: libp2p's `TransportTimeout` runs on `futures_timer`, which a paused
+    /// tokio clock does not move, so a paused test passes with or without the 10 s cap.
+    #[tokio::test]
+    async fn swarm_adds_no_dial_timeout_of_its_own() {
+        let slow = || {
+            MemoryTransport::default()
+                .and_then(|_, _| async {
+                    tokio::time::sleep(Duration::from_secs(11)).await;
+                    Err::<(PeerId, StreamMuxerBox), _>(std::io::Error::other("slow handshake finished"))
+                })
+                .boxed()
+        };
+        let mut listener = build(&identity::Keypair::generate_ed25519(), slow(), dummy::Behaviour);
+        let address: Multiaddr = "/memory/4471".parse().unwrap();
+        listener.listen_on(address.clone()).unwrap();
+        tokio::spawn(async move { loop { listener.select_next_some().await; } });
+
+        let mut dialer = build(&identity::Keypair::generate_ed25519(), slow(), dummy::Behaviour);
+        dialer.dial(address).unwrap();
+        let started = std::time::Instant::now();
+        let error = loop {
+            if let SwarmEvent::OutgoingConnectionError { error, .. } = dialer.select_next_some().await {
+                break error.to_string();
+            }
+        };
+
+        assert!(error.contains("slow handshake finished"), "dial ended with: {error}");
+        assert!(started.elapsed() >= Duration::from_secs(11));
+    }
 }

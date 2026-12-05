@@ -96,30 +96,36 @@ print("node-directory.json ok")
 
 step_rust_app() { cargo test --offline; }
 
+# A step runs inside `if` (run_step), where `set -e` does not apply: a step's status is only its last
+# command's. Steps with several commands therefore record each failure themselves. Before this, a
+# failing engine test run followed by passing protocol-5 tests printed "All checks passed"
+# (2026-11-27, reproduced with a cargo that fails once).
 step_rust_engine() (
-    cd xmr-btc-swap
+    cd xmr-btc-swap || exit 1
+    failed=0
     if [ "$DOCKER" -eq 1 ]; then
         # Everything, including the integration tests that start Bitcoin and Monero nodes in Docker.
-        cargo test --offline --workspace --no-fail-fast --features swap/protocol-v5
+        cargo test --offline --workspace --no-fail-fast --features swap/protocol-v5 || failed=1
     else
         # Unit tests of every crate plus the two integration tests that need no Docker. The other
         # swap/tests/*.rs files start nodes in containers: they wait out a 60 s timeout each and
         # fail without Docker.
         cargo test --offline --workspace --no-fail-fast --lib --bins \
-            --exclude monero-wallet --exclude monero-harness --features swap/protocol-v5
-        cargo test --offline -p swap --features protocol-v5 --test dial_check --test dojo_fee_estimator
+            --exclude monero-wallet --exclude monero-harness --features swap/protocol-v5 || failed=1
+        cargo test --offline -p swap --features protocol-v5 --test dial_check --test dojo_fee_estimator || failed=1
     fi
     # The protocol-5 crates (swap-p2p, swap-machine, ...) are their own workspace, which the one
     # above excludes, so their tests (setup, state machine) only run here.
-    cd protocol-v5
-    cargo test --offline --workspace --no-fail-fast
+    cd protocol-v5 || exit 1
+    cargo test --offline --workspace --no-fail-fast || failed=1
+    exit "$failed"
 )
 
 step_java() {
     if [ -n "$JAVA_COPY" ]; then
-        mkdir -p "$JAVA_COPY/app"
-        rsync -a --delete "$ROOT/app/src/" "$JAVA_COPY/app/src/"
-        (cd "$JAVA_COPY" && ./gradlew :app:test --offline -q)
+        mkdir -p "$JAVA_COPY/app" &&
+            rsync -a --delete "$ROOT/app/src/" "$JAVA_COPY/app/src/" &&
+            (cd "$JAVA_COPY" && ./gradlew :app:test --offline -q)
     else
         ./gradlew :app:test --offline -q
     fi

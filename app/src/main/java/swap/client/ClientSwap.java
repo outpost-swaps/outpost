@@ -301,6 +301,9 @@ public class ClientSwap implements App {
 
     private native void buyXmrV5(String json);
 
+    /** The user's answer to {@code onLockApprovalRequested} (src/lock_approval.rs). */
+    public static native void answerLockApproval(String swapId, boolean approved);
+
     private native void resume(String json);
 
     private native String cancelAndRefund(String json);

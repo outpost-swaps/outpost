@@ -67,7 +67,12 @@ fn our_fee_schedule_matches_eigenwallet() {
     }
 }
 
-/// The rate window a buyer accepts (half to 3x its estimate, and the path budget).
+/// The rate window a buyer accepts (one quarter to 3x its estimate, and the path budget).
+///
+/// The vectors come from 5.0.2. Eigenwallet 5.0.6 (#1300) lowered only the minimum, from half to
+/// one quarter of the estimate (never below 1 sat/vB); the maximum, the path budget, the fee
+/// schedule (`swap-core/src/bitcoin/fees.rs`) and the lock-fee floor are byte-identical between
+/// 5.0.2 and 5.0.6 (checked 2026-12-01). So `min_rate` is compared with the 5.0.6 rule.
 #[test]
 fn our_fee_limits_match_eigenwallet() {
     for case in vectors()["limits"].as_array().unwrap() {
@@ -76,7 +81,9 @@ fn our_fee_limits_match_eigenwallet() {
             ::bitcoin::Amount::from_sat(u(&case["amount"])),
         )
         .unwrap();
-        assert_eq!(limits.min_rate.0, u(&case["min_rate"]), "{case}");
+        let rate = u(&case["rate"]);
+        assert_eq!(limits.min_rate.0, rate.div_ceil(4).max(1000), "5.0.6 minimum: {case}");
+        assert!(limits.min_rate.0 <= u(&case["min_rate"]), "never stricter than 5.0.2: {case}");
         assert_eq!(limits.max_rate.0, u(&case["max_rate"]), "{case}");
         assert_eq!(limits.max_path_fee.to_sat(), u(&case["max_path_fee"]), "{case}");
     }

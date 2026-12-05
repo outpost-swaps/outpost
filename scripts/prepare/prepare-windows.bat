@@ -1,3 +1,6 @@
+rem Tor, from the Tor Project's signed Tor Expert Bundle (pinned hash + signature check).
+bash scripts/prepare/tor/fetch-tor.sh windows
+if errorlevel 1 exit /b 1
 cd xmr-btc-swap
 cargo build --release
 if errorlevel 1 exit /b 1

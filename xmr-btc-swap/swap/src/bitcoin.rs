@@ -77,12 +77,24 @@ pub mod address_serde_opt {
     }
 }
 
+/// Witness form of a signature, normalized to low-S (BIP-146) so the transaction relays.
+/// From Eigenwallet 5.1.0 (792370842); normalizing does not change the txid.
 pub fn to_ecdsa_signature(sig: Signature) -> ::bitcoin::ecdsa::Signature {
+    let mut signature = secp256k1::ecdsa::Signature::from_compact(&sig.to_bytes())
+        .expect("valid compact signature");
+    signature.normalize_s();
     ::bitcoin::ecdsa::Signature {
-        signature: secp256k1::ecdsa::Signature::from_compact(&sig.to_bytes())
-            .expect("valid compact signature"),
+        signature,
         sighash_type: ::bitcoin::EcdsaSighashType::All,
     }
+}
+
+/// A witness signature (DER plus sighash byte) as a secp256kfun signature.
+/// An empty element is an error, not a panic (Eigenwallet 5.1.0).
+pub fn witness_signature(sig: &[u8]) -> Result<Signature> {
+    let (_sighash, der) = sig.split_last().context("Empty witness signature")?;
+    let sig = secp256k1::ecdsa::Signature::from_der(der)?.serialize_compact();
+    Signature::from_bytes(sig).context("invalid signature")
 }
 
 #[cfg(test)]
@@ -353,6 +365,25 @@ impl From<Scalar> for PublicKey {
     }
 }
 
+/// Verify a signature received during swap setup and require low-S (BIP-146).
+/// A high-S signature would make the transaction it completes non-standard, so a
+/// counterparty could block it from relaying (Eigenwallet 5.1.0, 792370842).
+pub fn verify_sig_disallow_high_s(
+    verification_key: &PublicKey,
+    transaction_sighash: &Sighash,
+    sig: &Signature,
+) -> Result<()> {
+    let ecdsa = ECDSA::verify_only().enforce_low_s();
+
+    if ecdsa.verify(&verification_key.0, transaction_sighash, sig) {
+        Ok(())
+    } else {
+        bail!(InvalidSignature)
+    }
+}
+
+/// Verify a signature without the low-S rule: for signatures read from published
+/// transactions and for swaps set up before the rule.
 pub fn verify_sig(
     verification_key: &PublicKey,
     transaction_sighash: &Sighash,
@@ -731,5 +762,46 @@ mod tests {
             sanity_check_transaction_fee(proposed, estimate)
                 .expect("our own setup-time buffers must pass the peer sanity band");
         }
+    }
+
+    // Eigenwallet 5.1.0 (792370842): low-S in setup, normalized witnesses, no panic on an empty witness.
+    fn negate_s(sig: &Signature) -> Signature {
+        let (r_x, s) = sig.as_tuple();
+        let mut bytes = [0u8; 64];
+        bytes[..32].copy_from_slice(&r_x.to_bytes());
+        bytes[32..].copy_from_slice(&(-s).to_bytes());
+        Signature::from_bytes(bytes).expect("negated s is non-zero")
+    }
+
+    #[test]
+    fn setup_refuses_a_high_s_signature_that_published_checks_accept() {
+        let sk = SecretKey::new_random(&mut OsRng);
+        let digest: Sighash = [7u8; 32];
+        let low = sk.sign(digest);
+        let high = negate_s(&low);
+        assert!(high.as_tuple().1.is_high());
+
+        verify_sig_disallow_high_s(&sk.public(), &digest, &low).expect("low-S verifies");
+        assert!(verify_sig_disallow_high_s(&sk.public(), &digest, &high).is_err());
+        verify_sig(&sk.public(), &digest, &high).expect("published checks still accept high-S");
+    }
+
+    #[test]
+    fn witness_signatures_are_low_s() {
+        let sk = SecretKey::new_random(&mut OsRng);
+        let low = sk.sign([9u8; 32]);
+        let high = negate_s(&low);
+        assert_eq!(to_ecdsa_signature(high), to_ecdsa_signature(low.clone()));
+        assert_eq!(to_ecdsa_signature(low.clone()).signature.serialize_compact(), low.to_bytes());
+    }
+
+    #[test]
+    fn an_empty_witness_signature_is_an_error() {
+        assert!(witness_signature(&[]).is_err());
+        let sk = SecretKey::new_random(&mut OsRng);
+        let sig = sk.sign([3u8; 32]);
+        let mut item = to_ecdsa_signature(sig.clone()).signature.serialize_der().to_vec();
+        item.push(::bitcoin::EcdsaSighashType::All as u8);
+        assert_eq!(witness_signature(&item).unwrap(), sig);
     }
 }

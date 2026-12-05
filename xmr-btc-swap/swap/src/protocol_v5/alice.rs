@@ -214,6 +214,31 @@ pub(crate) fn encsig_route(timelock_open: bool, redeem_known: bool) -> EncSigRou
     }
 }
 
+/// Whether `XmrReadyToLock` must scan the shared Monero address before locking: only the first
+/// time. With a saved lock the output there is our own.
+pub(crate) fn shared_address_scan_needed(saved_lock: bool) -> bool {
+    !saved_lock
+}
+
+/// The transfer proof of a saved Monero lock, for a swap that reaches the XMR refund without one:
+/// only when that lock is on the chain (otherwise nothing was locked and there is nothing to
+/// refund).
+pub(crate) fn refund_proof_from_saved_lock(
+    on_chain: bool,
+    saved: &PendingMoneroLock,
+) -> Result<Option<crate::protocol_v5::core::monero::TransferProof>> {
+    if !on_chain {
+        return Ok(None);
+    }
+    let tx_key = ::monero::PrivateKey::from_str(&saved.tx_key)
+        .context("Invalid stored Monero transaction key")?;
+    Ok(Some(crate::protocol_v5::core::monero::TransferProof::new(
+        crate::protocol_v5::core::monero::TxHash(saved.tx_hash.clone()),
+        crate::protocol_v5::core::monero::PrivateKey::from_slice(tx_key.as_bytes())
+            .context("Invalid stored Monero transaction key")?,
+    )))
+}
+
 pub async fn run(mut context: AliceContext, mut swap: RegisteredSwap) -> Result<AliceState> {
     let initial = AliceState::Started {
         state3: Box::new(swap.state3.clone()),
@@ -408,7 +433,14 @@ async fn advance(
                 );
             }
 
-            if let Some(daemon) = &context.monero_daemon {
+            // A saved lock means this step already ran: the scan below passed then, the lock was
+            // built and may have been published before the next state was stored. Its output on
+            // the shared address is ours, so scanning again would refuse our own lock and leave
+            // the swap stuck here until the cancel timelock.
+            let pending_lock = context.store.load_pending_monero_lock(swap_id).await?;
+            if !shared_address_scan_needed(pending_lock.is_some()) {
+                tracing::info!(%swap_id, "ASB_XMR_LOCK_RESUMED: reusing the saved Monero lock");
+            } else if let Some(daemon) = &context.monero_daemon {
                 let transfer_request = state3.lock_xmr_transfer_request();
                 let public_spend_key =
                     ::monero::PublicKey::from_slice(&transfer_request.public_spend_key.as_bytes())
@@ -440,11 +472,7 @@ async fn advance(
                 );
             }
 
-            let constructed = if let Some(pending) = context
-                .store
-                .load_pending_monero_lock(swap_id)
-                .await?
-            {
+            let constructed = if let Some(pending) = pending_lock {
                 crate::monero::wallet::ConstructedTx {
                     tx_hash: crate::monero::TxHash(pending.tx_hash),
                     tx_blob: pending.tx_blob,
@@ -878,6 +906,25 @@ async fn advance(
             // refund. This used to be an error, so such a swap failed on every
             // start and never reached a terminal state (audit A-10). With the
             // retrying driver it would also have retried forever.
+            // A saved lock that is on the chain is ours even without a proof in the state: the ASB
+            // published it and stopped before storing the next state. Refund it rather than leave
+            // our Monero on the shared address.
+            let transfer_proof = match transfer_proof {
+                Some(proof) => Some(proof),
+                None => match context.store.load_pending_monero_lock(swap_id).await? {
+                    Some(pending) => {
+                        // An error here is retried (the step fails and runs again), never read as
+                        // "not on the chain": that would abandon a lock that is there.
+                        let on_chain = context
+                            .monero_wallet
+                            .transaction_present(&crate::monero::TxHash(pending.tx_hash.clone()))
+                            .await
+                            .context("Could not check whether the saved Monero lock is on the chain")?;
+                        refund_proof_from_saved_lock(on_chain, &pending)?
+                    }
+                    None => None,
+                },
+            };
             let Some(transfer_proof) = transfer_proof else {
                 tracing::info!(%swap_id, "ASB_SWAP_NOTHING_TO_REFUND");
                 return Ok(AliceState::SafelyAborted);
@@ -1012,6 +1059,54 @@ async fn advance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn saved_lock() -> PendingMoneroLock {
+        PendingMoneroLock {
+            tx_hash: "ab".repeat(32),
+            tx_blob: "00".to_string(),
+            tx_metadata: String::new(),
+            // a valid scalar: 1, little-endian
+            tx_key: format!("01{}", "00".repeat(31)),
+        }
+    }
+
+    #[test]
+    fn the_shared_address_is_scanned_only_before_the_first_lock() {
+        assert!(shared_address_scan_needed(false));
+        // A resumed swap with a saved lock must not refuse its own output.
+        assert!(!shared_address_scan_needed(true));
+    }
+
+    #[test]
+    fn a_saved_lock_on_the_chain_is_refunded_even_without_a_proof() {
+        let proof = refund_proof_from_saved_lock(true, &saved_lock()).unwrap().expect("a proof");
+        assert_eq!(proof.tx_hash().0, "ab".repeat(32));
+    }
+
+    #[test]
+    fn a_saved_lock_that_never_reached_the_chain_means_nothing_to_refund() {
+        assert!(refund_proof_from_saved_lock(false, &saved_lock()).unwrap().is_none());
+    }
+
+    /// The steps use the two decisions above in the right place: the saved lock is read before
+    /// the shared-address scan, and the refund looks for a saved lock before giving up.
+    #[test]
+    fn the_lock_and_refund_steps_use_the_saved_lock() {
+        let source = include_str!("alice.rs");
+        let step = |from: &str, to: &str| {
+            let start = source.find(from).expect(from);
+            &source[start..start + source[start..].find(to).expect(to)]
+        };
+        let lock = step("        AliceState::XmrReadyToLock {\n            state3,", "AliceState::XmrLockTransactionSent {\n                monero_wallet_restore_blockheight,\n                transfer_proof: proof");
+        let gate = lock.find("shared_address_scan_needed(pending_lock.is_some())").expect("scan gated by the saved lock");
+        assert!(gate < lock.find("scan_received_outputs").unwrap(), "the saved lock must be read before the scan");
+        assert!(lock.contains("if let Some(pending) = pending_lock"), "the saved lock must be reused");
+
+        let refund = step("        AliceState::XmrRefundable {\n            transfer_proof,", "construct_sweep_to_single");
+        let backstop = refund.find("refund_proof_from_saved_lock(on_chain, &pending)").expect("refund looks for the saved lock");
+        assert!(!refund.contains("unwrap_or(false)"), "a failed check must be retried, not read as 'not on the chain'");
+        assert!(backstop < refund.find("ASB_SWAP_NOTHING_TO_REFUND").unwrap());
+    }
 
     #[test]
     fn encsig_route_redeems_while_the_cancel_timelock_is_open() {

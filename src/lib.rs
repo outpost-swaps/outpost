@@ -19,6 +19,7 @@ mod buy_xmr;
 #[cfg(feature = "protocol-v5")]
 mod buy_xmr_v5;
 mod seller_fee;
+mod lock_approval;
 mod get_history;
 mod model;
 mod list_sellers;

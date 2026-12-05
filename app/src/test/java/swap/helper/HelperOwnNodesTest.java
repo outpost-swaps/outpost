@@ -25,6 +25,18 @@ public class HelperOwnNodesTest {
         assertFalse(HelperOwnNodes.isLocal(PUBLIC_A));
         assertFalse(HelperOwnNodes.isLocal(PUBLIC_B));
         assertFalse(HelperOwnNodes.isLocal(null));
+        // Same rule as the engine (bitcoin_wallet::tor_policy::host_is_local): link-local and
+        // IPv6 local ranges count too, look-alike names do not.
+        assertTrue(HelperOwnNodes.isLocal("http://192.168.1.20:18081"));
+        assertTrue(HelperOwnNodes.isLocal("http://169.254.10.10:18081"));
+        assertTrue(HelperOwnNodes.isLocal("http://[fd12:3456::1]:18081"));
+        assertTrue(HelperOwnNodes.isLocal("http://[fe80::1]:18081"));
+        assertTrue(HelperOwnNodes.isLocal("tcp://umbrel.local:50001"));
+        assertFalse(HelperOwnNodes.isLocal("http://[2001:db8::1]:18081"));
+        assertFalse(HelperOwnNodes.isLocal("http://192.168.1.20.evil.example:18081"));
+        assertFalse(HelperOwnNodes.isLocal("http://umbrel.local.evil.example:18081"));
+        assertFalse(HelperOwnNodes.isLocal("http://local:18081"));
+        assertFalse(HelperOwnNodes.isLocal("http://100.64.0.1:18081"));
     }
 
     @Test

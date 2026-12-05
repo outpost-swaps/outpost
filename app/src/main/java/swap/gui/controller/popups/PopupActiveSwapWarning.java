@@ -60,6 +60,12 @@ public class PopupActiveSwapWarning {
         }, "Seller fee rate");
     }
 
+    /** A Settings change would restart the ASB while it has unfinished swaps; true means go ahead. */
+    public static boolean confirmAsbRestart(Stage owner, long unfinishedSwaps, String change) {
+        return show(owner, swap.model.AsbRestartWarning.summary(unfinishedSwaps, change), false,
+                swap.model.AsbRestartWarning.text(unfinishedSwaps), "Restart the ASB?");
+    }
+
     private static boolean show(Stage owner, String summary, boolean asbRunning, String[] text) {
         return show(owner, summary, asbRunning, text, "Swap in progress");
     }

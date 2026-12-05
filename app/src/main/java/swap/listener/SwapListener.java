@@ -129,6 +129,12 @@ public interface SwapListener {
     }
 
     /** Native ([BJJJ)V, seller_fee::on_seller_fee_rate_too_high: seller rate, our limit, our estimate (sat/kvB). */
+    /** The seller's final offer, to confirm before the swap commits to locking Bitcoin (0.1.1 #3). */
+    default void onLockApprovalRequested(byte[] swapIdBytes, byte[] detailsJsonBytes) {
+        this.onLockApprovalRequested(new String(swapIdBytes, StandardCharsets.UTF_8),
+                new String(detailsJsonBytes, StandardCharsets.UTF_8));
+    }
+
     default void onSellerFeeRateTooHigh(byte[] swapIdBytes, long sellerRate, long ourMax, long ourEstimate) {
         String swapId = new String(swapIdBytes, StandardCharsets.UTF_8);
         this.onSellerFeeRateTooHigh(swapId, sellerRate, ourMax, ourEstimate);
@@ -169,6 +175,9 @@ public interface SwapListener {
     void onXmrReceived(String swapId, long receivedPiconero, long feePiconero);
 
     void onSellerFeeRateTooHigh(String swapId, long sellerRate, long ourMax, long ourEstimate);
+
+    /** Must answer with {@code ClientSwap.answerLockApproval(swapId, approved)} exactly once. */
+    void onLockApprovalRequested(String swapId, String detailsJson);
 
     void onXmrLockConfirmation(String txid, long confirmations);
 

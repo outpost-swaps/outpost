@@ -314,11 +314,21 @@
 
         <VBox styleClass="app-card" GridPane.columnIndex="1" GridPane.hgrow="ALWAYS" GridPane.vgrow="ALWAYS">
             <children>
-                <Label styleClass="app-card-title" text="Sellers" textFill="#c0201a">
-                    <font>
-                        <Font name="Arial Bold" size="14.0" />
-                    </font>
-                </Label>
+                <HBox alignment="BASELINE_LEFT" spacing="12.0">
+                    <children>
+                        <Label styleClass="app-card-title" text="Sellers" textFill="#c0201a">
+                            <font>
+                                <Font name="Arial Bold" size="14.0" />
+                            </font>
+                        </Label>
+                        <Region HBox.hgrow="ALWAYS" />
+                        <Label text="Prices and amounts in BTC" textFill="#727272">
+                            <font>
+                                <Font name="Arial" size="11.0" />
+                            </font>
+                        </Label>
+                    </children>
+                </HBox>
                 <PercentTableView fx:id="sellerTable" maxHeight="1.7976931348623157E308" VBox.vgrow="ALWAYS">
                     <VBox.margin>
                         <Insets bottom="6.0" top="6.0" />

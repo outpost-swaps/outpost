@@ -37,15 +37,28 @@ public final class HelperElectrumProbe {
     }
 
     /**
+     * Whether a server is reached through Tor: everything except this machine and the user's own
+     * network ({@link HelperOwnNodes#isLocalHost}), which Tor refuses. The same rule as the engine.
+     */
+    static boolean viaTor(String host) {
+        return !HelperOwnNodes.isLocalHost(host);
+    }
+
+    /**
      * Connections through the Tor SOCKS proxy at {@code socksPort}. The host name goes to the proxy
-     * unresolved, so nothing is looked up outside Tor; there is no direct fallback. TLS (on onion
-     * services) does not check certificates: an onion address authenticates itself.
+     * unresolved, so nothing is looked up outside Tor; there is no direct fallback. A server on this
+     * machine or the user's own network is opened directly instead (Tor refuses those addresses),
+     * so the connection test matches what the swap engine does. TLS (on onion services) does not
+     * check certificates: an onion address authenticates itself.
      */
     public static Connector throughTor(int socksPort) {
         return (host, port, tls, timeoutMillis) -> {
-            Socket socket = new Socket(new Proxy(Proxy.Type.SOCKS, new InetSocketAddress("127.0.0.1", socksPort)));
+            boolean tor = viaTor(host);
+            Socket socket = tor
+                    ? new Socket(new Proxy(Proxy.Type.SOCKS, new InetSocketAddress("127.0.0.1", socksPort)))
+                    : new Socket(Proxy.NO_PROXY);
             try {
-                socket.connect(InetSocketAddress.createUnresolved(host, port), timeoutMillis);
+                socket.connect(tor ? InetSocketAddress.createUnresolved(host, port) : new InetSocketAddress(host, port), timeoutMillis);
                 socket.setSoTimeout(timeoutMillis);
                 if (!tls) {
                     return socket;
@@ -76,9 +89,11 @@ public final class HelperElectrumProbe {
                 OutputStream out = socket.getOutputStream();
                 BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
 
-                call(out, in, 1, "server.version", "[\"outpost-probe\",\"1.4\"]");
-                int height = call(out, in, 2, "blockchain.headers.subscribe", "[]").getJSONObject("result").getInt("height");
-                String header = call(out, in, 3, "blockchain.block.header", "[0]").getString("result");
+                // The same first request as the wallet: the swap wallet's Electrum client never sends
+                // server.version, so a server that refuses requests until it gets one (Mullvad's,
+                // dropped 2026-11-14) passed this check and then failed the wallet.
+                int height = call(out, in, 1, "blockchain.headers.subscribe", "[]").getJSONObject("result").getInt("height");
+                String header = call(out, in, 2, "blockchain.block.header", "[0]").getString("result");
                 String genesis = genesisHash(header);
                 String wanted = testnet ? TESTNET4_GENESIS : MAINNET_GENESIS;
                 long millis = System.currentTimeMillis() - started;

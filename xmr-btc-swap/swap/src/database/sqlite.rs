@@ -38,7 +38,12 @@ impl SqliteDatabase {
         Self: std::marker::Sized,
     {
         let path_str = format!("sqlite:{}", path.as_ref().display());
-        let pool = SqlitePool::connect(&path_str).await?;
+        // Creates the file when it is missing. A plain connect failed on a new profile's first swap
+        // (the app has created the file itself since 2026-11-14, HelperProperties
+        // .ensureSwapDatabaseFile; the engine no longer depends on that). The file is made owner-only
+        // below, before any swap data is written.
+        let options = sqlx::sqlite::SqliteConnectOptions::from_str(&path_str)?.create_if_missing(true);
+        let pool = SqlitePool::connect_with(options).await?;
         let mut sqlite = Self { pool, cipher };
         sqlite.run_migrations().await?;
         // A pre-registration reservation cannot survive an ASB restart: no
@@ -1060,6 +1065,25 @@ mod tests {
             "opening the database must clear pre-registration reservations left by a crash"
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_missing_database_file_is_created() -> Result<()> {
+        let path = tempdir().unwrap().into_path().join("sqlite");
+        assert!(!path.exists());
+
+        let db = SqliteDatabase::open(&path).await?;
+        let swap_id = Uuid::new_v4();
+        db.insert_latest_state(swap_id, State::Alice(AliceState::BtcRedeemed)).await?;
+        assert_eq!(db.get_state(swap_id).await?, State::Alice(AliceState::BtcRedeemed));
+        assert!(path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "the new database is owner-only");
+        }
         Ok(())
     }
 

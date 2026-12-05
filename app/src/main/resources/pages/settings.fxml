@@ -60,7 +60,7 @@
                                         <Button mnemonicParsing="false" onAction="#onChangeDojoClick" prefWidth="132.0" text="Change..." />
                                     </children>
                                 </HBox>
-                                <Label text="The Bitcoin backend for your wallet: balances, fee estimates and swap funding. A changed Dojo is used after the next start." wrapText="true" textFill="#9a9a9a" alignment="CENTER_LEFT" maxHeight="1.7976931348623157E308" VBox.vgrow="ALWAYS">
+                                <Label text="The Bitcoin backend for your wallet: balances and fee estimates. A changed Dojo is used after the next start." wrapText="true" textFill="#9a9a9a" alignment="CENTER_LEFT" maxHeight="1.7976931348623157E308" VBox.vgrow="ALWAYS">
                                     <font>
                                         <Font name="Arial" size="13.0" />
                                     </font>

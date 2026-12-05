@@ -427,3 +427,26 @@
     -fx-font-size: 11;
 }
 
+
+/* Sellers table (0.1.1): how a seller is reached, and how its price compares with the market. */
+.seller-tag {
+    -fx-font-size: 10px;
+    -fx-font-family: "Arial";
+    -fx-padding: 1 6 1 6;
+    -fx-background-radius: 8;
+    -fx-border-radius: 8;
+    -fx-border-width: 1;
+    -fx-min-width: 40;
+    -fx-alignment: center;
+}
+.seller-tag-onion { -fx-text-fill: #c9a7f0; -fx-background-color: rgba(125, 70, 190, 0.18); -fx-border-color: rgba(160, 110, 220, 0.45); }
+.seller-tag-dns   { -fx-text-fill: #9fc3e8; -fx-background-color: rgba(60, 120, 190, 0.16); -fx-border-color: rgba(100, 150, 210, 0.45); }
+.seller-tag-ip    { -fx-text-fill: #b4b4b4; -fx-background-color: rgba(120, 120, 120, 0.16); -fx-border-color: rgba(150, 150, 150, 0.40); }
+.seller-tag-peer  { -fx-text-fill: #919191; -fx-background-color: transparent; -fx-border-color: #3a3a3a; }
+.seller-name { -fx-text-fill: #d0d0d0; }
+.table-view .table-cell.seller-delta-good { -fx-text-fill: #7fc98f; }
+.table-view .table-cell.seller-delta-fair { -fx-text-fill: #d0d0d0; }
+.table-view .table-cell.seller-delta-high { -fx-text-fill: #e0a44a; }
+.table-view .table-cell.seller-delta-unknown { -fx-text-fill: #727272; }
+.table-view .table-cell.seller-refund-partial { -fx-text-fill: #e0a44a; }
+.seller-name-link:hover { -fx-underline: true; -fx-text-fill: #ffffff; }

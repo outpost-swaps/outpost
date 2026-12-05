@@ -147,6 +147,13 @@ public class SettingsController extends BaseController {
 
         xmrNode.valueProperty().addListener((observable, oldValue, newValue) -> resetTestButton(testMoneroButton));
         xmrNode.valueProperty().addListener((observable, oldValue, newValue) -> {
+            if (revertingSelection) {
+                return; // putting the old node back after "Keep current settings"
+            }
+            if (newValue != null && oldValue != null && !newValue.equals(oldValue) && asbRestartNeedsAsking()) {
+                askThenApply(xmrNode, oldValue, "the Monero node", () -> setXmrNode(newValue));
+                return;
+            }
             if (newValue != null) {
                 if (oldValue == null)
                     setXmrNode(newValue);
@@ -191,8 +198,12 @@ public class SettingsController extends BaseController {
 
         electrumServer.valueProperty().addListener((observable, oldValue, newValue) -> resetTestButton(testElectrumButton));
         electrumServer.valueProperty().addListener((observable, oldValue, newValue) -> {
-            if (refreshingElectrumList) {
-                return; // refilling the list is not a choice of server
+            if (refreshingElectrumList || revertingSelection) {
+                return; // refilling the list, or putting the old server back, is not a choice of server
+            }
+            if (newValue != null && oldValue != null && !newValue.equals(oldValue) && asbRestartNeedsAsking()) {
+                askThenApply(electrumServer, oldValue, "the Electrum server", () -> setElectrumServer(newValue));
+                return;
             }
             if (newValue != null) {
                 if (oldValue == null)
@@ -204,6 +215,54 @@ public class SettingsController extends BaseController {
     }
 
     private boolean refreshingElectrumList;
+    private boolean revertingSelection;
+
+    /**
+     * Before a change that restarts a running ASB with unfinished swaps, ask first (AsbRestartWarning).
+     * True when there is nothing to ask or the user chose to go ahead. Call on the FX thread.
+     */
+    private boolean okToRestartAsb(String change) {
+        long unfinished = LiquidityController.unfinishedAsbSwaps();
+        if (!swap.model.AsbRestartWarning.needed(GUISwap.isAsbRunning(), unfinished)) {
+            return true;
+        }
+        javafx.stage.Window window = updateButton.getScene() == null ? null : updateButton.getScene().getWindow();
+        boolean go = swap.gui.controller.popups.PopupActiveSwapWarning.confirmAsbRestart(
+                window instanceof javafx.stage.Stage stage ? stage : null, unfinished, change);
+        if (!go) {
+            MainController.getInstance().printSwapLogLn(LogType.INFO,
+                    "Kept the current settings: the ASB has " + unfinished + " unfinished swap" + (unfinished == 1 ? "" : "s") + ".", false);
+        }
+        return go;
+    }
+
+    private boolean asbRestartNeedsAsking() {
+        return swap.model.AsbRestartWarning.needed(GUISwap.isAsbRunning(), LiquidityController.unfinishedAsbSwaps());
+    }
+
+    /**
+     * Asks once the list's change event has finished (a window opened inside it, while the drop-down is
+     * still closing, is not safe in JavaFX), then applies the change or puts the old choice back.
+     */
+    private void askThenApply(ComboBox<String> box, String previous, String change, Runnable apply) {
+        javafx.application.Platform.runLater(() -> {
+            if (okToRestartAsb(change)) {
+                apply.run();
+            } else {
+                revertSelection(box, previous);
+            }
+        });
+    }
+
+    /** Puts the previous choice back without treating it as a new choice. */
+    private void revertSelection(ComboBox<String> box, String previous) {
+        revertingSelection = true;
+        try {
+            box.setValue(previous);
+        } finally {
+            revertingSelection = false;
+        }
+    }
 
     /**
      * Discovery finished: refill the Electrum list with the servers that passed. The selection stays
@@ -279,6 +338,9 @@ public class SettingsController extends BaseController {
 
     @FXML
     public void onUpdateButtonClick() {
+        if (tradingChanged && !okToRestartAsb("the ASB trading settings")) {
+            return; // the edits stay in the fields and Update stays enabled
+        }
         String min = asbMinBtc.getText().trim();
         String max = asbMaxBtc.getText().trim();
         String rate = asbRateFee.getValue().toString().trim();
@@ -379,10 +441,8 @@ public class SettingsController extends BaseController {
                         + "over Tor). Outputs stay fully verified; the daemon sees your\n"
                         + "sync pattern. Test networks and localhost are always trusted."));
 
-        poolSize.setItems(FXCollections.observableArrayList("0.025btc", "0.25btc"));
-        String currentPoolSize = HelperProperties.getPoolSize();
-        boolean savedValueStillValid = List.of("0.025btc", "0.25btc").contains(currentPoolSize);
-        poolSize.setValue(savedValueStillValid ? currentPoolSize : "0.025btc");
+        poolSize.setItems(FXCollections.observableArrayList(HelperProperties.POOL_SIZES));
+        poolSize.setValue(HelperProperties.getPoolSize()); // always one of POOL_SIZES
 
         autoTx0.selectedProperty().addListener((obs, oldVal, newVal) -> { mixingChanged = true; updateButton.setDisable(false); });
         trustDaemon.selectedProperty().addListener((obs, oldVal, newVal) -> {
@@ -396,22 +456,22 @@ public class SettingsController extends BaseController {
         ownMoneroNode.setTooltip(new Tooltip(
                 "The selected node is yours. It is pinned (no failover to public nodes),\n"
                         + "trusted for fast sync, and trusted alone for the seller's lock check."));
-        daemonFailover.setSelected(HelperProperties.isDaemonFailover());
+        daemonFailover.setSelected(daemonFailoverShown());
         daemonFailover.setTooltip(new Tooltip(
-                "Auto-switch to the next healthy Monero daemon when the active\n"
-                        + "one drops. Off = the configured daemon is PINNED (no\n"
-                        + "switching), curated default or not. Takes effect next start."));
+                "Switch to the next healthy public node when the selected one\n"
+                        + "drops. On by default for the app's public nodes; your own node\n"
+                        + "is never switched. Off = pinned. Takes effect next start."));
         daemonFailover.selectedProperty().addListener((obs, oldVal, newVal) -> {
             if (!showingNodeTypeDefaults) {
                 saveTakesEffectNextStart("daemonFailover", newVal, "Daemon Failover");
             }
         });
         moneroNodeType().install();
-        electrumFailover.setSelected(HelperProperties.isElectrumFailover());
+        electrumFailover.setSelected(electrumFailoverShown());
         electrumFailover.setTooltip(new Tooltip(
-                "Auto-switch to the next healthy electrum server when the active\n"
-                        + "one drops. Off = the configured server is PINNED (no\n"
-                        + "switching), curated default or not. Takes effect next start."));
+                "Switch to the next healthy public server when the selected one\n"
+                        + "drops. On by default for the app's public servers; your own server\n"
+                        + "is never switched. Off = pinned. Takes effect next start."));
         electrumFailover.selectedProperty().addListener((obs, oldVal, newVal) -> {
             if (!showingNodeTypeDefaults) {
                 saveTakesEffectNextStart("electrumFailover", newVal, "Electrum Failover");
@@ -450,6 +510,18 @@ public class SettingsController extends BaseController {
     }
 
     /** An own Electrum server is pinned: show failover off (greyed) without saving it. */
+    /**
+     * What the failover boxes show: what applies to the selected server now (see HelperFailover), so a public
+     * server whose switch was never set shows ticked, and the user's own server shows unticked.
+     */
+    private static boolean electrumFailoverShown() {
+        return GUISwap.appSwap != null && GUISwap.appSwap.isElectrumFailoverInEffect();
+    }
+
+    private static boolean daemonFailoverShown() {
+        return GUISwap.appSwap != null && GUISwap.appSwap.isDaemonFailoverInEffect();
+    }
+
     static boolean shownElectrumFailover(boolean ownServer, boolean savedFailover) {
         return !ownServer && savedFailover;
     }
@@ -457,7 +529,7 @@ public class SettingsController extends BaseController {
     private void applyElectrumServerType(boolean ownServer) {
         showingNodeTypeDefaults = true;
         try {
-            electrumFailover.setSelected(shownElectrumFailover(ownServer, HelperProperties.isElectrumFailover()));
+            electrumFailover.setSelected(shownElectrumFailover(ownServer, electrumFailoverShown()));
         } finally {
             showingNodeTypeDefaults = false;
         }
@@ -474,7 +546,7 @@ public class SettingsController extends BaseController {
      * show that (greyed) without saving it, so the saved choices come back for a public node.
      */
     private void applyMoneroNodeType(boolean ownNode) {
-        boolean[] shown = shownNodeOptions(ownNode, HelperProperties.isDaemonFailover(), HelperProperties.isTrustRemoteDaemon());
+        boolean[] shown = shownNodeOptions(ownNode, daemonFailoverShown(), HelperProperties.isTrustRemoteDaemon());
         showingNodeTypeDefaults = true;
         try {
             daemonFailover.setSelected(shown[0]);
@@ -747,6 +819,7 @@ public class SettingsController extends BaseController {
         runServerTest(url, testElectrumButton, "Electrum server", port -> {
             swap.helper.HelperElectrumProbe.Result r = swap.helper.HelperElectrumProbe.probe(url, testnet,
                     swap.helper.HelperElectrumProbe.throughTor(port), 60_000);
+            if (r.ok()) swap.helper.HelperSavedServerCheck.testPassed(url);
             return new String[] {String.valueOf(r.ok()), r.ok() ? "Connected (" + seconds(r.millis()) + ", block " + r.height() + ")" : r.reason()};
         });
     }
@@ -759,6 +832,7 @@ public class SettingsController extends BaseController {
         runServerTest(url, testMoneroButton, "Monero node", port -> {
             swap.helper.HelperMoneroProbe.Result r = swap.helper.HelperMoneroProbe.probe(url, stagenet,
                     swap.helper.HelperElectrumProbe.throughTor(port), 60_000);
+            if (r.ok()) swap.helper.HelperSavedServerCheck.testPassed(url);
             return new String[] {String.valueOf(r.ok()), r.ok() ? "Connected (" + seconds(r.millis()) + ", block " + r.height() + ")" : r.reason()};
         });
     }
@@ -771,12 +845,15 @@ public class SettingsController extends BaseController {
      * Runs one server test off the UI thread. The button itself shows the state (there is no room for
      * a result line in these rows): "Testing... 5 s", then "\u2713 2.1 s" in green or "\u2717 No answer"
      * in red, with the details in its tooltip and in the swap log. Clicking it again tests again; a
-     * different server selected puts it back to "Test connection".
+     * different server selected puts it back to "Test connection", and so does a minute passing, so an old
+     * result never looks like a fresh one.
      */
     private void runServerTest(String url, Button button, String what, java.util.function.IntFunction<String[]> test) {
         if (url == null || url.isBlank()) {
             return;
         }
+        // A new test makes any earlier result's clear timer stand down.
+        button.getProperties().put(TEST_RUN_KEY, new Object());
         button.setDisable(true);
         button.setStyle("");
         button.setTooltip(null);
@@ -810,10 +887,31 @@ public class SettingsController extends BaseController {
                 button.setTooltip(new Tooltip(url + "\n" + (ok ? detail : "Did not pass: " + detail)));
                 MainController.getInstance().printSwapLogLn(ok ? LogType.SUCCESS : LogType.WARN,
                         what + " " + url + (ok ? ": " + detail + "." : " test failed: " + detail + "."), false);
+                clearResultLater(button);
             });
         }, "settings-server-test");
         thread.setDaemon(true);
         thread.start();
+    }
+
+    private static final String TEST_RUN_KEY = "outpost.serverTestRun";
+    static final javafx.util.Duration TEST_RESULT_SHOWN = javafx.util.Duration.seconds(60);
+
+    /** After a minute the button reads "Test connection" again (the result stays in the swap log). */
+    private static void clearResultLater(Button button) {
+        Object run = button.getProperties().get(TEST_RUN_KEY);
+        javafx.animation.PauseTransition clear = new javafx.animation.PauseTransition(TEST_RESULT_SHOWN);
+        clear.setOnFinished(e -> {
+            if (resultStillShown(button.getProperties().get(TEST_RUN_KEY), run, button.isDisable())) {
+                resetTestButton(button);
+            }
+        });
+        clear.play();
+    }
+
+    /** The timer clears only its own result: not one from a later test, and not while a test is running. */
+    static boolean resultStillShown(Object currentRun, Object timerRun, boolean testing) {
+        return currentRun != null && currentRun == timerRun && !testing;
     }
 
     /** A different server was selected: the last result no longer applies. */

@@ -64,8 +64,9 @@ public class AppSwap implements App {
     private final List<Multiaddr> rendezvousPeers = Arrays.asList(
             new Multiaddr(Multiaddr.Protocol.DNS4, "discovery.eigenwallet.org", Multiaddr.Protocol.TCP, 443, Multiaddr.Protocol.WSS, Multiaddr.Protocol.P2P, "12D3KooWGRvf7qVQDrNR5nfYD6rKrbgeTi9x8RrbdxbmsPvxL4mw"),
             new Multiaddr(Multiaddr.Protocol.DNS4, "discovery2.eigenwallet.org", Multiaddr.Protocol.TCP, 443, Multiaddr.Protocol.WSS, Multiaddr.Protocol.P2P, "12D3KooWA6cnqJpVnreBVnoro8midDL9Lpzmg8oJPoAGi7YYaamE"),
-            new Multiaddr(Multiaddr.Protocol.DNS4, "dht.stealthswap.ninja", Multiaddr.Protocol.TCP, 443, Multiaddr.Protocol.WSS, Multiaddr.Protocol.P2P, "12D3KooWGjcxdpsEWspGGwkQJ9BRJQjtBQFsLk36zJxrXSBPQWov"),
-            new Multiaddr(Multiaddr.Protocol.DNS4, "p2p.myexchange.cash", Multiaddr.Protocol.TCP, 443, Multiaddr.Protocol.WSS, Multiaddr.Protocol.P2P, "12D3KooWQQeUXdMkwJo8zESkKo7xek7NtVgqh1Q4RPnJCTmESX1Z")
+            new Multiaddr(Multiaddr.Protocol.DNS4, "dht.stealthswap.ninja", Multiaddr.Protocol.TCP, 443, Multiaddr.Protocol.WSS, Multiaddr.Protocol.P2P, "12D3KooWGjcxdpsEWspGGwkQJ9BRJQjtBQFsLk36zJxrXSBPQWov")
+            // p2p.myexchange.cash is a seller, not a rendezvous point (it stays in knownMakers below): asked for a
+            // rendezvous lookup it never answered, so every seller refresh waited the full 90 s for it.
     );
 
     private final List<Multiaddr> rendezvousOnionPeers = Arrays.asList(
@@ -240,7 +241,12 @@ public class AppSwap implements App {
     }
 
     public ListSellersResponse listSellers(ListSellersRequest listSellersRequest) {
-        String json = listSellers(listSellersRequest.toJson().toString());
+        return listSellers(listSellersRequest, null);
+    }
+
+    /** As {@link #listSellers(ListSellersRequest)}; {@code onQuoted} gets each seller as soon as it quotes. */
+    public ListSellersResponse listSellers(ListSellersRequest listSellersRequest, java.util.function.Consumer<swap.model.Seller> onQuoted) {
+        String json = listSellers(listSellersRequest.toJson().toString(), quoteListener(onQuoted));
         if (json == null) {
             System.err.println("Seller list request returned no response; showing empty list.");
             return ListSellersResponse.empty();
@@ -249,7 +255,12 @@ public class AppSwap implements App {
     }
 
     public ListSellersResponse listSellersDirect(ListSellersDirectRequest listSellersDirectRequest) {
-        String json = listSellersDirect(listSellersDirectRequest.toJson().toString());
+        return listSellersDirect(listSellersDirectRequest, null);
+    }
+
+    /** As {@link #listSellersDirect(ListSellersDirectRequest)}; {@code onQuoted} gets each seller as soon as it quotes. */
+    public ListSellersResponse listSellersDirect(ListSellersDirectRequest listSellersDirectRequest, java.util.function.Consumer<swap.model.Seller> onQuoted) {
+        String json = listSellersDirect(listSellersDirectRequest.toJson().toString(), quoteListener(onQuoted));
         if (json == null) {
             System.err.println("Direct seller list request returned no response; showing empty list.");
             return ListSellersResponse.empty();
@@ -326,6 +337,32 @@ public class AppSwap implements App {
         return mergeElectrumServers(getCuratedElectrumServers(), custom, HelperElectrumDiscovery.discovered(!mainnet));
     }
 
+    /**
+     * Whether the Bitcoin wallets (swap and ASB) may fail over from the saved Electrum server. Never for the
+     * user's own server; see {@link swap.helper.HelperFailover} for the whole rule. Public servers = the packaged
+     * list and the ones discovered through Dojo Bay, never the ones the user added.
+     */
+    public boolean isElectrumFailoverInEffect() {
+        boolean mainnet = getParams() == MainNetParams.get();
+        List<String> publicServers = new ArrayList<>();
+        getCuratedElectrumServers().forEach(server -> publicServers.add(server.url()));
+        HelperElectrumDiscovery.discovered(!mainnet).forEach(server -> publicServers.add(server.url()));
+        return swap.helper.HelperFailover.inEffect(HelperProperties.getElectrumFailoverSetting(),
+                HelperProperties.isElectrumServerOwn(), getElectrumServer(), HelperProperties.getElectrumOwnServers(),
+                publicServers);
+    }
+
+    /**
+     * Whether the Monero wallets may fail over from the saved node. Never for the user's own node; see
+     * {@link swap.helper.HelperFailover}. Public nodes = the packaged list, never the ones the user added.
+     */
+    public boolean isDaemonFailoverInEffect() {
+        List<String> publicNodes = getCuratedMoneroDaemons().stream().map(XmrNode::url).collect(Collectors.toList());
+        return swap.helper.HelperFailover.inEffect(HelperProperties.getDaemonFailoverSetting(),
+                HelperProperties.isMoneroNodeOwn(), getMoneroDaemon(), HelperProperties.getMoneroOwnNodes(),
+                publicNodes);
+    }
+
     /** Curated first, the user's own next (replacing a curated entry with the same URL), discovered last (never replacing). */
     static List<ElectrumServer> mergeElectrumServers(List<ElectrumServer> curated, List<ElectrumServer> custom, List<ElectrumServer> discovered) {
         java.util.LinkedHashMap<String, ElectrumServer> nodes = new java.util.LinkedHashMap<>();
@@ -371,7 +408,7 @@ public class AppSwap implements App {
                 HelperMoneroWitnesses.testNetworkOptIn(),
                 getMoneroDaemon(),
                 HelperProperties.isMoneroNodeOwn(),
-                HelperProperties.isDaemonFailoverInEffect(),
+                isDaemonFailoverInEffect(),
                 getCuratedMoneroDaemons(),
                 new java.security.SecureRandom());
     }
@@ -654,7 +691,7 @@ public class AppSwap implements App {
 
         String savedDaemon = getMoneroDaemon();
         List<String> curated = getMoneroDaemonUrls();
-        boolean failoverAllowed = HelperProperties.isDaemonFailoverInEffect();
+        boolean failoverAllowed = isDaemonFailoverInEffect();
 
         List<String> pool = new ArrayList<>();
         pool.add(savedDaemon);
@@ -814,7 +851,7 @@ public class AppSwap implements App {
         return electrumPoolUrls(
                 getElectrumServer(),
                 getElectrumServers().stream().map(ElectrumServer::url).collect(Collectors.toList()),
-                HelperProperties.isElectrumFailoverInEffect());
+                isElectrumFailoverInEffect());
     }
 
     /**
@@ -855,7 +892,7 @@ public class AppSwap implements App {
 
         String savedServer = getElectrumServer();
         List<String> curated = getElectrumServers().stream().map(ElectrumServer::url).collect(Collectors.toList());
-        boolean failoverAllowed = HelperProperties.isElectrumFailoverInEffect();
+        boolean failoverAllowed = isElectrumFailoverInEffect();
 
         List<String> pool = new ArrayList<>();
         pool.add(savedServer);
@@ -1021,9 +1058,21 @@ public class AppSwap implements App {
         swapClient.start();
     }
 
-    private native String listSellers(String json);
+    /** Turns the native per-quote JSON into sellers; a malformed one is skipped (the final list still has it). */
+    static SellerQuoteListener quoteListener(java.util.function.Consumer<swap.model.Seller> onQuoted) {
+        if (onQuoted == null) return null;
+        return sellerJson -> {
+            try {
+                ListSellersResponse.fromSellerJson(sellerJson).sellers().forEach(onQuoted);
+            } catch (RuntimeException error) {
+                System.err.println("Skipping a quoted seller that could not be read: " + error);
+            }
+        };
+    }
 
-    private native String listSellersDirect(String json);
+    private native String listSellers(String json, SellerQuoteListener listener);
+
+    private native String listSellersDirect(String json, SellerQuoteListener listener);
 
     public void resume(ResumeRequest resumeRequest) {
         startClient(resumeRequest.swapId(), new ClientSwap(this, resumeRequest));

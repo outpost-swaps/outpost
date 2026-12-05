@@ -39,6 +39,11 @@ use std::sync::Mutex as SyncMutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 use std::time::Instant;
+
+/// Longest one status check of a watched transaction may take before it is given up and retried.
+const STATUS_CHECK_TIMEOUT: Duration = Duration::from_secs(120);
+/// Longest the Electrum servers get to answer one merkle proof request.
+const INCLUSION_PROOF_TIMEOUT: Duration = Duration::from_secs(90);
 use sync_ext::{CumulativeProgressHandle, InnerSyncCallback, SyncCallbackExt};
 use tokio::sync::Mutex as TokioMutex;
 use tokio::sync::RwLock as TokioRwLock;
@@ -1436,13 +1441,25 @@ impl Wallet {
                     let mut idle_since: Option<Instant> = None;
 
                     loop {
-                        let new_status = client
-                            .status_of_script(&tx, false)
-                            .await
-                            .unwrap_or_else(|error| {
+                        // Bounded: one status check that never returned froze this loop, and with it
+                        // the wait for a mined refund, for 20+ minutes (mainnet swap 9eb1d760,
+                        // 2026-11-30). A stuck check is now given up and retried.
+                        let new_status = match tokio::time::timeout(
+                            STATUS_CHECK_TIMEOUT,
+                            client.status_of_script(&tx, false),
+                        )
+                        .await
+                        {
+                            Ok(Ok(status)) => status,
+                            Ok(Err(error)) => {
                                 tracing::warn!(%txid, error = ?error, "Failed to get status of script");
                                 ScriptStatus::Retrying
-                            });
+                            }
+                            Err(_) => {
+                                tracing::warn!(%txid, timeout_secs = STATUS_CHECK_TIMEOUT.as_secs(), "Bitcoin status check did not finish in time; trying again");
+                                ScriptStatus::Retrying
+                            }
+                        };
 
                         if new_status != ScriptStatus::Retrying {
                             last_status = Some(trace_status_change(txid, last_status, new_status));
@@ -1729,8 +1746,9 @@ impl Wallet {
         let sync_response = self
             .electrum_client
             .inner
-            .call("sync_wallet", move |client| {
+            .call_watched("sync_wallet", SYNC_SILENCE_LIMIT, move |client, progress| {
                 let sync_request_factory = sync_request_factory.clone();
+                let progress = progress.clone();
                 let callback = callback.clone();
                 client.populate_tx_cache(known_txs.iter().cloned());
 
@@ -1744,7 +1762,10 @@ impl Wallet {
                 // Build the sync request
                 let sync_request = sync_request_factory
                     .build()
-                    .inspect(move |_, progress| {
+                    .inspect(move |_, sync_progress| {
+                        // Each answered script shows the server is alive.
+                        progress.tick();
+                        let progress = sync_progress;
                         if let Ok(mut guard) = callback.lock() {
                             guard.call(progress.consumed() as u64, progress.total() as u64);
                         }
@@ -2658,7 +2679,21 @@ fn vsize_weight(vsize: usize) -> Result<Weight> {
 /// timeout; this cap only backstops a session that stops responding at all.
 const SYNC_CALL_TIMEOUT_SECS: u8 = 150;
 
+/// A sync attempt whose server answers nothing for this long is dropped for the next server.
+///
+/// In 158 healthy sync calls (Nov 2026 logs) the longest quiet stretch was 15.9 s (the
+/// transaction downloads after the last script, which do not tick) and the first script was
+/// answered within 9.2 s. A server that went silent held "Preparing swap" for the whole 150 s
+/// above; now it costs 30 s.
+const SYNC_SILENCE_LIMIT: Duration = Duration::from_secs(30);
+
 impl Client {
+    /// The highest Bitcoin block height the Electrum servers reported, or None before the first answer.
+    pub fn latest_block_height(&self) -> Option<u32> {
+        let height = u32::from(*self.latest_block_height.lock().expect("latest_block_height mutex poisoned"));
+        (height > 0).then_some(height)
+    }
+
     fn balancer_config(socks5_proxy: Option<String>) -> ElectrumBalancerConfig {
         ElectrumBalancerConfig {
             socks5_proxy,
@@ -2730,15 +2765,27 @@ impl Client {
     }
 
     /// Update the block height.
+    ///
+    /// Asks the Electrum servers in parallel and takes the highest tip, so that a server which is
+    /// stuck on an old tip cannot freeze our confirmation counts and timelocks (Eigenwallet 5.0.5,
+    /// 5ccc6531). A server reporting a tip too high can at worst make us publish a cancel or refund
+    /// early, which the network rejects as not yet final; we then retry.
     pub async fn update_block_height(&self) -> Result<()> {
-        let latest_block = self
+        let results = self
             .inner
-            .call("block_headers_subscribe", |client| {
-                client.inner.block_headers_subscribe()
+            .join_quorum("block_headers_subscribe", |client| {
+                let latest_block = client.inner.block_headers_subscribe()?;
+
+                BlockHeight::try_from(latest_block).map_err(|e| {
+                    bdk_electrum::electrum_client::Error::Protocol(
+                        format!("Invalid block height: {:#}", e).into(),
+                    )
+                })
             })
             .await
             .context("Failed to subscribe to header notifications")?;
-        let latest_block_height = BlockHeight::try_from(latest_block)?;
+
+        let latest_block_height = highest_block_height(results)?;
 
         let mut current = self
             .latest_block_height
@@ -3002,15 +3049,20 @@ impl Client {
             return Ok(InclusionVerdict::Proven);
         }
 
-        let results = self
-            .inner
-            .join_quorum("transaction_get_merkle", move |client| {
-                let proof = client.inner.transaction_get_merkle(&txid, height as usize)?;
-                let header = client.inner.block_header(height as usize)?;
-                Ok((proof, header))
-            })
-            .await
-            .context("Failed to ask the Electrum servers for a merkle proof")?;
+        // Bounded like the status check that calls it: the proof is asked only once a
+        // transaction is mined, so a hang here stalled exactly the confirmations we wait for.
+        let results = tokio::time::timeout(
+            INCLUSION_PROOF_TIMEOUT,
+            self.inner
+                .join_quorum("transaction_get_merkle", move |client| {
+                    let proof = client.inner.transaction_get_merkle(&txid, height as usize)?;
+                    let header = client.inner.block_header(height as usize)?;
+                    Ok((proof, header))
+                }),
+        )
+        .await
+        .map_err(|_| anyhow!("The Electrum servers did not answer the merkle proof request for {txid} within {} s", INCLUSION_PROOF_TIMEOUT.as_secs()))?
+        .context("Failed to ask the Electrum servers for a merkle proof")?;
 
         let verdict = judge_inclusion_proofs(&txid, results, self.min_header_difficulty)?;
 
@@ -3319,6 +3371,10 @@ impl VerifyPsbtPrevouts for Wallet {
 
 #[async_trait::async_trait]
 impl BitcoinWallet for Wallet {
+    fn latest_block_height(&self) -> Option<u32> {
+        self.electrum_client.latest_block_height()
+    }
+
     async fn balance(&self) -> Result<Amount> {
         Wallet::balance(self).await
     }
@@ -6190,5 +6246,45 @@ mod inclusion_proof_tests {
             .unwrap();
         client.verify_inclusion_at(txid(), HEIGHT).await.unwrap();
         assert!(client.verified_inclusions.lock().unwrap().contains(&(txid(), HEIGHT)));
+    }
+}
+
+/// The highest tip among the servers that answered; an error only when none did.
+fn highest_block_height<E: Into<bdk_electrum::electrum_client::Error>>(
+    results: Vec<std::result::Result<BlockHeight, E>>,
+) -> Result<BlockHeight> {
+    let mut highest = None;
+    let mut errors = Vec::new();
+    for result in results {
+        match result {
+            Ok(block_height) => highest = highest.max(Some(block_height)),
+            Err(error) => errors.push(error.into()),
+        }
+    }
+    highest.ok_or_else(|| {
+        anyhow::Error::from(electrum_pool::MultiError::new(
+            errors,
+            "Failed to subscribe to header notifications",
+        ))
+    })
+}
+
+#[cfg(test)]
+mod highest_block_height_tests {
+    use super::*;
+
+    fn error() -> bdk_electrum::electrum_client::Error {
+        bdk_electrum::electrum_client::Error::Protocol("down".into())
+    }
+
+    #[test]
+    fn the_highest_tip_wins_over_a_stuck_server() {
+        let results = vec![Ok(BlockHeight::from(100u32)), Ok(BlockHeight::from(105u32)), Err(error())];
+        assert_eq!(highest_block_height(results).unwrap(), BlockHeight::from(105u32));
+    }
+
+    #[test]
+    fn no_answer_at_all_is_an_error() {
+        assert!(highest_block_height::<bdk_electrum::electrum_client::Error>(vec![Err(error()), Err(error())]).is_err());
     }
 }

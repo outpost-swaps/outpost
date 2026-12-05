@@ -267,7 +267,11 @@ public class SwapsController extends BaseController {
             });
         }
     };
-    private Coin currentXmrPriceInBtc = Coin.ZERO;
+    private volatile Coin currentXmrPriceInBtc = Coin.ZERO;
+    /** The spot when each seller's quote arrived: the table's Spot column compares the quote with it. */
+    private final swap.model.SpotAtQuote spotAtQuote = new swap.model.SpotAtQuote();
+    /** True once the price feed has given a price this run (until then the spot shown is last run's). */
+    private volatile boolean spotIsLive;
     private Coin currentAvgSellerPriceInBtc = null;
     private String refundAddress;
 
@@ -371,8 +375,21 @@ public class SwapsController extends BaseController {
         return cancelButton;
     }
 
+    /** A live price from the price feed. */
     public void setXmrPrice(Coin priceInBtc) {
+        applyXmrPrice(priceInBtc, true);
+    }
+
+    /**
+     * {@code live} is false for the price saved at the last run, shown until the feed answers. Quotes are only
+     * recorded against a live price: a saved one can be weeks old (2026-11-30: 0.007636 saved, 0.006467 live),
+     * and the quotes that arrived before the feed showed about 15% under the market.
+     */
+    private void applyXmrPrice(Coin priceInBtc, boolean live) {
         this.currentXmrPriceInBtc = priceInBtc;
+        if (live) this.spotIsLive = true;
+        // The 'vs market' column depends on this price: redraw the rows.
+        updateGui(() -> sellerTable.getTableView().refresh());
 
         MainController mainController = MainController.getInstance();
         if (mainController != null)
@@ -428,7 +445,7 @@ public class SwapsController extends BaseController {
         try {
             if (!LAST_SPOT_FILE.exists()) return;
             Coin cached = Coin.parseCoin(Files.readString(LAST_SPOT_FILE.toPath()).trim());
-            if (cached.value > 0) setXmrPrice(cached);
+            if (cached.value > 0) applyXmrPrice(cached, false);
         } catch (Exception ignored) {
         }
     }
@@ -441,63 +458,55 @@ public class SwapsController extends BaseController {
     }
 
     private void setSellersTable() {
-        // Widths add up to 100. The two narrow columns need room for the title plus the sort arrow:
-        // at 10% each the arrow covered "%Δ" and cut "Refund" to "Ref…".
-        PercentTableColumn<Seller, String> sellerColumn = new PercentTableColumn<>("Seller");
-        sellerColumn.setPercentWidth(30);
-        sellerColumn.setCellValueFactory(param -> new SimpleStringProperty(param.getValue().multiaddr()));
-
-        PercentTableColumn<Seller, String> minColumn = new PercentTableColumn<>("Min. BTC");
-        minColumn.setPercentWidth(15);
-        minColumn.setCellValueFactory(param -> new SimpleStringProperty(Coin.parseCoin(String.valueOf(param.getValue().minQuantity())).toPlainString()));
-
-        PercentTableColumn<Seller, String> maxColumn = new PercentTableColumn<>("Max. BTC");
-        maxColumn.setPercentWidth(17);
-        maxColumn.setCellValueFactory(param -> new SimpleStringProperty(Coin.parseCoin(String.valueOf(param.getValue().maxQuantity())).toPlainString()));
-
-        PercentTableColumn<Seller, String> priceColumn = new PercentTableColumn<>("XMR Price");
-        priceColumn.setPercentWidth(15);
-        priceColumn.setCellValueFactory(param -> new SimpleStringProperty(Coin.parseCoin(String.valueOf(param.getValue().price())).toPlainString()));
-
-        PercentTableColumn<Seller, String> refundColumn = new PercentTableColumn<>("Refund");
-        refundColumn.setPercentWidth(12);
-        refundColumn.setCellValueFactory(param -> {
-            String policy = param.getValue().refundPolicy();
-            return new SimpleStringProperty(policy == null || policy.isEmpty() ? "-" : policy);
-        });
-
-        PercentTableColumn<Seller, String> spreadColumn = new PercentTableColumn<>("% Δ");
-        spreadColumn.setPercentWidth(11);
-        spreadColumn.setText("% Δ");
-        spreadColumn.setCellValueFactory(param -> {
-            Coin sellerPrice = Coin.parseCoin(param.getValue().price() + "");
-            if (currentXmrPriceInBtc != Coin.ZERO) {
-                long currentPriceSatoshis = currentXmrPriceInBtc.value;
-                long sellerPriceSatoshis = sellerPrice.value;
-                long difference = sellerPriceSatoshis - currentPriceSatoshis;
-                long percentage = Math.round(((double) difference / (double) currentPriceSatoshis) * 100d);
-                String finalString = "≈ " + percentage + "%";
-                return new SimpleStringProperty(finalString);
-            } else {
-                return new SimpleStringProperty("-");
-            }
-        });
-
-        // These columns show text ("≈ 39%", "98.5%", "0.0004"), which sorts alphabetically: "≈ 39%" landed
-        // between "≈ 5%" and "≈ 3%". Sort by the number in the text instead; a "-" sorts lowest.
-        for (PercentTableColumn<Seller, String> numeric : List.of(minColumn, maxColumn, priceColumn, spreadColumn, refundColumn)) {
-            numeric.setComparator(NumericTextSort::compare);
-        }
-
-        sellerTable.getTableView().getColumns().addAll(Arrays.asList(sellerColumn, minColumn, maxColumn, priceColumn, spreadColumn, refundColumn));
+        // Columns, widths and cell styling live in SellerTableColumns (short name with an onion/dns/ip tag,
+        // range, price, distance from the market, refund). The market price is read when a cell is drawn.
+        swap.gui.node.SellerTableColumns.install(sellerTable,
+                (java.util.function.ToDoubleFunction<Seller>) seller -> spotAtQuote.spotFor(SellerListMerge.key(seller),
+                        seller.price(), currentXmrPriceInBtc.value / 100_000_000.0),
+                multiaddr -> sellerRecords.get(swap.model.SellerRecord.peerId(multiaddr)));
         sellerTable.getTableView().setItems(sellersObservableList);
-        // Columns must always fit the visible width. The percent helper sizes them to the full width, so once the
-        // list is long enough for a vertical scrollbar the columns overflow and a horizontal scrollbar appears.
-        sellerTable.getTableView().setColumnResizePolicy(javafx.scene.control.TableView.CONSTRAINED_RESIZE_POLICY);
+        watchHistoryForSellerRecords();
+    }
+
+    /** Your own record with each seller (by peer id), from History; the Sellers table shows it as a dot. */
+    private volatile java.util.Map<String, swap.model.SellerRecord> sellerRecords = java.util.Map.of();
+    private boolean watchingHistory;
+
+    /**
+     * Follows History's swap list (loaded at start-up and on refresh) and redraws the Sellers table when it
+     * changes. History may not exist yet when this page is built, so this is tried again on each seller refresh.
+     */
+    private void watchHistoryForSellerRecords() {
+        if (watchingHistory) return;
+        MainController main = MainController.getInstance();
+        swap.gui.controller.pages.HistoryController history = main == null ? null : main.getHistoryController();
+        if (history == null) return;
+        watchingHistory = true;
+        // Off the UI thread: History's swaps plus failed starts read from the swap logs.
+        Runnable recompute = () -> GUISwap.executorService.submit(() -> {
+            java.util.List<SwapData> swaps = java.util.List.copyOf(history.historyObservableList);
+            java.util.Set<String> ids = new java.util.HashSet<>();
+            swaps.forEach(s -> ids.add(s.swapId()));
+            java.io.File logs = new java.io.File(swap.lib.AppSwap.getSwapRootDir(), "logs");
+            sellerRecords = swap.model.SellerRecord.withFailedStarts(swap.model.SellerRecord.fromHistory(swaps),
+                    swap.model.SellerRecord.failedStartsFromLogs(logs, ids));
+            updateGui(() -> sellerTable.getTableView().refresh());
+        });
+        history.historyObservableList.addListener((javafx.collections.ListChangeListener<SwapData>) change -> recompute.run());
+        recompute.run();
+    }
+
+    /** Automatic retries of the current start (the user's click is attempt 1). FX thread only. */
+    private int retryAttempt;
+
+    /** The next {@link #startSwap} is an automatic retry of a failed quote. FX thread. */
+    public void noteRetry() {
+        retryAttempt++;
     }
 
     @FXML
     public void onStartButtonClick() {
+        retryAttempt = 0;
         String xmrAddress = moneroAddressTextField.getText();
         String libp2pAddress = libp2pPeerTextField.getText();
         this.refundAddress = GUISwap.appSwap.getWalletSupplier().getWallet(WhirlpoolAccount.SWAPS_REFUNDS, AddressType.SEGWIT_NATIVE).getNextAddress().getAddressString(AddressType.SEGWIT_NATIVE); // TODO: test
@@ -555,9 +564,10 @@ public class SwapsController extends BaseController {
         ConcurrentHashMap<String, Seller> carriedOver = new ConcurrentHashMap<>();
         // The list this refresh settles on once every source has answered (or the deadline passed); late answers join it.
         java.util.concurrent.atomic.AtomicReference<java.util.Map<String, Seller>> settled = new java.util.concurrent.atomic.AtomicReference<>();
+        watchHistoryForSellerRecords();
         updateGui(() -> {
-            sellersObservableList.forEach(seller -> carriedOver.put(seller.multiaddr(), seller));
-            this.refreshSellerText.setText("Checked 0/" + totalServers);
+            sellersObservableList.forEach(seller -> carriedOver.put(SellerListMerge.key(seller), seller));
+            this.refreshSellerText.setText(SellerListMerge.searchingText(sellersObservableList.size()));
         });
         rendezvousPeers.forEach(rendezvousPeer -> {
             Thread listSellersThread = new Thread(() -> {
@@ -565,7 +575,8 @@ public class SwapsController extends BaseController {
                 try {
                     if (HelperAddress.isLibp2pPeerValid(rendezvousPeer.toString()) && GUISwap.appSwap != null) {
                         ListSellersRequest listSellersRequest = new ListSellersRequest(GUISwap.appSwap.getSeedAsBase64(), rendezvousPeer.toString(), GUISwap.appSwap.getProxyPort(), GUISwap.appSwap.getParams());
-                        ListSellersResponse response = GUISwap.appSwap.listSellers(listSellersRequest);
+                        ListSellersResponse response = GUISwap.appSwap.listSellers(listSellersRequest,
+                                seller -> showQuotedSeller(seller, oursSeenInList, sellerConcurrentHashMap, totalServers, serversChecked, refreshGeneration, carriedOver, settled));
                         if (response != null) sellersResponse = response;
                     }
                 } catch (Throwable error) {
@@ -587,7 +598,8 @@ public class SwapsController extends BaseController {
                 // mainnet makers to testnet takers — network mismatch. Skip there.
                 if (GUISwap.appSwap != null && !appSwap.getParams().equals(TestNet3Params.get())) {
                     ListSellersDirectRequest directRequest = new ListSellersDirectRequest(GUISwap.appSwap.getSeedAsBase64(), GUISwap.appSwap.getKnownMakers(), GUISwap.appSwap.getProxyPort(), GUISwap.appSwap.getParams());
-                    ListSellersResponse response = GUISwap.appSwap.listSellersDirect(directRequest);
+                    ListSellersResponse response = GUISwap.appSwap.listSellersDirect(directRequest,
+                            seller -> showQuotedSeller(seller, oursSeenInList, sellerConcurrentHashMap, totalServers, serversChecked, refreshGeneration, carriedOver, settled));
                     if (response != null) sellersResponse = response;
                 }
             } catch (Throwable error) {
@@ -606,8 +618,7 @@ public class SwapsController extends BaseController {
             if (sellerRefreshGeneration.get() != refreshGeneration || serversChecked.get() >= totalServers) return;
             updateGui(() -> {
                 if (sellerRefreshGeneration.get() != refreshGeneration) return;
-                refreshSellerText.setText("Waiting " + serversChecked.get() + "/" + totalServers
-                        + " · " + sellerConcurrentHashMap.size() + " sellers");
+                refreshSellerText.setText(SellerListMerge.searchingText(sellersObservableList.size()));
             });
         }, SELLER_REFRESH_SLOW_NOTICE_SECONDS, TimeUnit.SECONDS);
 
@@ -623,6 +634,82 @@ public class SwapsController extends BaseController {
         }, SELLER_REFRESH_HARD_DEADLINE_SECONDS, TimeUnit.SECONDS);
     }
 
+    /**
+     * Replaces the table's sellers, logging any that leave it (by short name, no address), so a seller that
+     * disappears from the table can be traced (2026-11-30: sellers were seen to vanish during a first refresh).
+     */
+    private void showSellers(java.util.Collection<Seller> sellers) {
+        java.util.Set<String> now = new java.util.HashSet<>();
+        for (Seller seller : sellers) now.add(SellerListMerge.key(seller));
+        for (Seller seller : sellersObservableList) {
+            if (!now.contains(SellerListMerge.key(seller))) {
+                System.out.println("[SELLERS] left the table: " + swap.model.SellerDisplay.shortName(seller.multiaddr()));
+            }
+        }
+        // Rows arrive in no order: cheapest first, or by the column the user clicked.
+        sellersObservableList.setAll(swap.gui.node.SellerTableColumns.cheapestFirst(sellers));
+        if (!sellerTable.getTableView().getSortOrder().isEmpty()) sellerTable.getTableView().sort();
+    }
+
+    /** Adds one quoted seller to this refresh's sellers (our own ASB only when allowed), updating the Liquidity page if it is ours. */
+    private void acceptSeller(Seller seller, AtomicBoolean oursSeenInList, ConcurrentHashMap<String, Seller> sellerConcurrentHashMap) {
+        boolean isAsbRunning = GUISwap.isAsbRunning();
+        String ownPeerId = isAsbRunning ? GUISwap.appAsb.getPeerId() : "";
+        String ownAddress = isAsbRunning ? GUISwap.appAsb.getExternalAddress() : "";
+        boolean sellerIsUs = SelfAsbPolicy.isOwnAsb(seller.multiaddr(), ownPeerId, ownAddress);
+        if (sellerIsUs) {
+            oursSeenInList.set(true);
+
+            // update Liquidity page to display actual min/max & xmr price
+            updateGui(() -> {
+                LiquidityController.getInstance().minBtc.setText(Coin.parseCoin(String.valueOf(seller.minQuantity())).toPlainString());
+                LiquidityController.getInstance().maxBtc.setText(Coin.parseCoin(String.valueOf(seller.maxQuantity())).toPlainString());
+                LiquidityController.getInstance().setOurRate(seller.getPrice());
+            });
+            if (SelfAsbPolicy.shouldReject(
+                    seller.multiaddr(), isAsbRunning, ownPeerId, ownAddress,
+                    SelfAsbPolicy.isAllowedByEnvironment())) {
+                return;
+            }
+        }
+
+        // Before the feed's first price the spot is last run's: not recorded, so the column uses the live one.
+        if (spotIsLive) spotAtQuote.quoted(SellerListMerge.key(seller), seller.price(), currentXmrPriceInBtc.value / 100_000_000.0);
+        sellerConcurrentHashMap.merge(SellerListMerge.key(seller), seller, SellerListMerge::preferred);
+    }
+
+    /**
+     * One seller whose quote just arrived, while its server is still busy with slower sellers: shown at once
+     * (before, a server's sellers appeared only when its whole lookup ended, up to a minute later). It does not
+     * count the server as done; that still happens when the server's full list comes back.
+     */
+    private void showQuotedSeller(Seller seller,
+                                  AtomicBoolean oursSeenInList,
+                                  ConcurrentHashMap<String, Seller> sellerConcurrentHashMap,
+                                  int totalServers,
+                                  AtomicLong serversChecked,
+                                  long refreshGeneration,
+                                  ConcurrentHashMap<String, Seller> carriedOver,
+                                  java.util.concurrent.atomic.AtomicReference<java.util.Map<String, Seller>> settled) {
+        acceptSeller(seller, oursSeenInList, sellerConcurrentHashMap);
+        updateGui(() -> {
+            if (sellerRefreshGeneration.get() != refreshGeneration) return;
+            try {
+                showSellers(SellerListMerge.shown(settled.get(), carriedOver, sellerConcurrentHashMap).values());
+                swap.helper.HelperSellerStats.Stats stats = swap.helper.HelperSellerStats.of(new java.util.ArrayList<>(sellersObservableList));
+                Coin total = stats.totalMax();
+                totalXmrForSaleInBtcText.setText(total.value > 0 ? "Max: " + formatBtcAmount(total) : "Max: —");
+                updateAvgSellerPrice(stats.averagePrice());
+                long checked = serversChecked.get();
+                // A late quote after the refresh finished still updates the count.
+                refreshSellerText.setText(checked < totalServers
+                        ? SellerListMerge.searchingText(sellersObservableList.size())
+                        : SellerListMerge.foundText(sellersObservableList.size()));
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
     private void handleFetchedSellers(ListSellersResponse sellersResponse,
                                       AtomicLong serversChecked,
                                       AtomicBoolean oursSeenInList,
@@ -633,32 +720,7 @@ public class SwapsController extends BaseController {
                                       java.util.concurrent.atomic.AtomicReference<java.util.Map<String, Seller>> settled,
                                       long startedAtMillis) {
         int fetched = sellersResponse.sellers().size();
-        if (fetched > 0) {
-            sellersResponse.sellers()
-                    .forEach(seller -> {
-                        boolean isAsbRunning = GUISwap.isAsbRunning();
-                        String ownPeerId = isAsbRunning ? GUISwap.appAsb.getPeerId() : "";
-                        String ownAddress = isAsbRunning ? GUISwap.appAsb.getExternalAddress() : "";
-                        boolean sellerIsUs = SelfAsbPolicy.isOwnAsb(seller.multiaddr(), ownPeerId, ownAddress);
-                        if (sellerIsUs) {
-                            oursSeenInList.set(true);
-
-                            // update Liquidity page to display actual min/max & xmr price
-                            updateGui(() -> {
-                                LiquidityController.getInstance().minBtc.setText(Coin.parseCoin(String.valueOf(seller.minQuantity())).toPlainString());
-                                LiquidityController.getInstance().maxBtc.setText(Coin.parseCoin(String.valueOf(seller.maxQuantity())).toPlainString());
-                                LiquidityController.getInstance().setOurRate(seller.getPrice());
-                            });
-                            if (SelfAsbPolicy.shouldReject(
-                                    seller.multiaddr(), isAsbRunning, ownPeerId, ownAddress,
-                                    SelfAsbPolicy.isAllowedByEnvironment())) {
-                                return;
-                            }
-                        }
-
-                        sellerConcurrentHashMap.put(seller.multiaddr(), seller);
-                    });
-        }
+        sellersResponse.sellers().forEach(seller -> acceptSeller(seller, oursSeenInList, sellerConcurrentHashMap));
 
         serversChecked.addAndGet(1);
         long checked = serversChecked.get();
@@ -679,12 +741,10 @@ public class SwapsController extends BaseController {
                     java.util.LinkedHashMap<String, Seller> shown = new java.util.LinkedHashMap<>(
                             settled.get() != null ? settled.get() : carriedOver);
                     shown.putAll(sellerConcurrentHashMap);
-                    sellersObservableList.setAll(shown.values());
+                    showSellers(shown.values());
                 } else if (fetched > 0) {
                     // Still going: what was on screen, plus what has been found so far. Nothing disappears yet.
-                    java.util.LinkedHashMap<String, Seller> shown = new java.util.LinkedHashMap<>(carriedOver);
-                    shown.putAll(sellerConcurrentHashMap);
-                    sellersObservableList.setAll(shown.values());
+                    showSellers(SellerListMerge.shown(null, carriedOver, sellerConcurrentHashMap).values());
                 }
 
                 // Computed here, on the screen thread, from everything fetched so far: values worked out
@@ -702,11 +762,11 @@ public class SwapsController extends BaseController {
                             SELLER_REFRESH_TIMEOUTS.schedule(this::onRefreshSellersButtonClick, 1, TimeUnit.SECONDS);
                         }
                     }
-                    refreshSellerText.setText("");
+                    refreshSellerText.setText(SellerListMerge.foundText(sellersObservableList.size()));
                     MainController.getInstance().setAsbListed(oursSeenInList.get());
                     if (checked == totalServers) {
                         System.out.println("[SELLERS] refresh done: " + checked + "/" + totalServers + " servers, "
-                                + sellerConcurrentHashMap.size() + " sellers, "
+                                + sellerConcurrentHashMap.size() + " sellers (" + sellersObservableList.size() + " in the table), "
                                 + (System.currentTimeMillis() - startedAtMillis) / 1000 + " s");
                         // Right after start (or after hours closed) Tor is often not ready: most sources fail in
                         // seconds and the list stays nearly empty until the next 10-minute refresh. Try again soon.
@@ -723,8 +783,7 @@ public class SwapsController extends BaseController {
                         }
                     }
                 } else {
-                    refreshSellerText.setText("Checked " + checked + "/" + totalServers
-                            + " · " + sellerConcurrentHashMap.size() + " sellers");
+                    refreshSellerText.setText(SellerListMerge.searchingText(sellersObservableList.size()));
                 }
             } catch (Exception ignored) {
             }
@@ -803,7 +862,17 @@ public class SwapsController extends BaseController {
                     mainController.printSwapLogLn(LogType.INFO, "Could not start swap: Another swap is already running.", false);
                     return;
                 }
-                String message = "Preparing to exchange Bitcoin for Monero... Please wait...";
+                // A retry says so: "Preparing to exchange..." again read like a new swap.
+                String message = retryAttempt > 0 ? "Trying again (attempt " + (retryAttempt + 1) + ")..."
+                        : "Preparing to exchange Bitcoin for Monero... Please wait...";
+                // Said before the swap begins: a server the last check found down that this swap cannot route around.
+                for (String warning : new String[] {
+                        swap.helper.HelperSavedServerCheck.startWarning("Bitcoin server", GUISwap.appSwap.getElectrumServer(),
+                                GUISwap.appSwap.isElectrumFailoverInEffect(), "Electrum"),
+                        swap.helper.HelperSavedServerCheck.startWarning("Monero node", GUISwap.appSwap.getMoneroDaemon(),
+                                GUISwap.appSwap.isDaemonFailoverInEffect(), "Monero")}) {
+                    if (warning != null) mainController.printSwapLogLn(LogType.WARN, warning, false);
+                }
                 startPreparingHeartbeat();
                 updateGui(() -> {
                     beginSwapAction();
@@ -1254,11 +1323,29 @@ public class SwapsController extends BaseController {
         updateGui(() -> applySwapStatusDetail(text, tooltip));
     }
 
+    /** "Copy transaction ID" for a txid, "Copy" for any other text; always the full value. */
+    static String copyMenuLabel(String full) {
+        return isTxid(full) ? "Copy transaction ID" : "Copy";
+    }
+
+    private static javafx.scene.control.ContextMenu copyMenu(String full) {
+        javafx.scene.control.MenuItem copy = new javafx.scene.control.MenuItem(copyMenuLabel(full));
+        copy.setOnAction(event -> {
+            javafx.scene.input.ClipboardContent content = new javafx.scene.input.ClipboardContent();
+            content.putString(full);
+            javafx.scene.input.Clipboard.getSystemClipboard().setContent(content);
+        });
+        return new javafx.scene.control.ContextMenu(copy);
+    }
+
     private void applySwapStatusDetail(String text, @Nullable String tooltip) {
         String full = text == null ? "" : text;
         // Only single-token txids get width-fitting/ellipsis. Error text keeps
         // its existing character cap and is never reformatted here.
         swapStatusDetail.setText(isTxid(full) ? fitStatusDetailToWidth(full) : full);
+        // Right-click copies the whole value: the field shows a shortened txid, so its own Copy
+        // would copy the "…" version.
+        swapStatusDetail.setContextMenu(full.isBlank() ? null : copyMenu(full));
         // TextField otherwise scrolls to the end when the text exceeds its
         // width, which looked right-aligned. Keep the start visible; long
         // technical detail belongs in the tooltip/swap log.

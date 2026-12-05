@@ -48,6 +48,10 @@ Desktop app (Java, in app/)
 - netlayer (Tor for Java, Berndpruenster and the pokkst fork) and the Tor binaries it starts.
   Tor is under the BSD 3-Clause license.
 - The full list of Java dependencies and versions is in app/build.gradle.
+- app/src/main/resources/images/ashigaru-whirlpool.png and ashigaru-whirlpool@2x.png are the white
+  simple swirl of the Ashigaru Whirlpool logo from Ashigaru's brand assets (v3), under the Creative
+  Commons Attribution-ShareAlike 4.0 license (https://creativecommons.org/licenses/by-sa/4.0/). They
+  were cropped to the swirl and resized to 18 and 36 pixels; these copies are under the same license.
 
 Programs shipped beside the app
 -------------------------------

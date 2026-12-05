@@ -26,8 +26,8 @@ jobs:
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: outpost-linux-x64
           path: pkg
@@ -46,7 +46,7 @@ jobs:
         run: ./scripts/ci/test-linux-package.sh deb pkg "${{ matrix.os }}"
       - name: Save the screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: screens-${{ matrix.os }}
           path: screenshots/
@@ -61,8 +61,8 @@ jobs:
         run: |
           apt-get update
           apt-get install -y ca-certificates git xvfb imagemagick libgtk-3-0 libxtst6 libxxf86vm1 libgl1 libasound2
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: outpost-linux-x64
           path: pkg
@@ -76,7 +76,7 @@ jobs:
         run: ./scripts/ci/test-linux-package.sh deb pkg debian-12
       - name: Save the screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: screens-debian-12
           path: screenshots/
@@ -89,8 +89,8 @@ jobs:
     steps:
       - name: Tools
         run: dnf install -y git tar which xorg-x11-server-Xvfb xorg-x11-xauth ImageMagick gtk3 libXtst alsa-lib mesa-libGL
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: outpost-linux-x64
           path: pkg
@@ -104,7 +104,7 @@ jobs:
         run: ./scripts/ci/test-linux-package.sh rpm pkg fedora-40
       - name: Save the screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: screens-fedora-40
           path: screenshots/

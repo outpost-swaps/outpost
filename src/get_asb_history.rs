@@ -87,7 +87,9 @@ pub async extern "system" fn Java_swap_lib_AppAsb_getHistory(
     let protocol_v5 = Vec::new();
 
     let swaps_final = build_asb_history(&swaps, protocol_v5);
-    let result = GetHistoryResponse { swaps: swaps_final };
+    // Buyers are anonymous peers: the ASB history shows no seller column.
+    // ASB amounts come from the app's earnings record, not from here.
+    let result = GetHistoryResponse { swaps: swaps_final, sellers: std::collections::HashMap::new(), amounts: std::collections::HashMap::new() };
     match serde_json::to_string(&result) {
         Ok(response_json) => match env.new_string(response_json) {
             Ok(response) => response.into_inner(),

@@ -104,7 +104,7 @@ public class HelperProperties {
             moneroDaemon = appProperties.getProperty(KEY_MONERO_DAEMON);
             electrumServer = appProperties.getProperty(KEY_ELECTRUM_SERVER);
             autoTx0 = Boolean.parseBoolean(appProperties.getProperty(KEY_AUTO_TX0, "false"));
-            poolSize = appProperties.getProperty(KEY_POOL_SIZE, "0.01btc");
+            poolSize = appProperties.getProperty(KEY_POOL_SIZE, DEFAULT_POOL_SIZE);
             scode = appProperties.getProperty(KEY_SCODE);
             propertiesVersion = Integer.parseInt(appProperties.getProperty(KEY_FILE_VERSION, "1"));
             hasSeenUpdatePopup = Boolean.parseBoolean(appProperties.getProperty(KEY_HAS_SEEN_UPDATE_POPUP, "false"));
@@ -152,7 +152,7 @@ public class HelperProperties {
                 minQuantity = "0.001"; // defaults
                 maxQuantity = "0.05";
                 fee = "5";
-                poolSize = "0.01btc";
+                poolSize = DEFAULT_POOL_SIZE;
                 propertiesVersion = 1;
                 appProperties.setProperty(KEY_SEED, mnemonicEncrypted);
                 appProperties.setProperty(KEY_PASSPHRASE, String.valueOf(hasPassphrase));
@@ -422,8 +422,21 @@ public class HelperProperties {
         return autoTx0;
     }
 
+    /** The Whirlpool pools the coordinator runs (Ashigaru): the only sizes Settings offers. */
+    public static final java.util.List<String> POOL_SIZES = java.util.List.of("0.025btc", "0.25btc");
+    public static final String DEFAULT_POOL_SIZE = "0.025btc";
+
+    /**
+     * The pool Auto Tx0 aims for: the saved size when it is one of POOL_SIZES, otherwise the default, which is
+     * also what Settings shows then. (Older files say "0.01btc", a pool that no longer exists; mixing then fell
+     * back to the largest pool the balance allowed while Settings showed 0.025.)
+     */
     public static String getPoolSize() {
-        return poolSize;
+        return validPoolSize(poolSize);
+    }
+
+    static String validPoolSize(String saved) {
+        return saved != null && POOL_SIZES.contains(saved) ? saved : DEFAULT_POOL_SIZE;
     }
 
     public static String getScode() {
@@ -455,13 +468,14 @@ public class HelperProperties {
         return raw != null && raw.equals("true");
     }
 
-    /**
-     * Failover as it actually applies: a node declared as the user's own is pinned, so failover is
-     * off whatever the saved failover switch says (it would otherwise add public nodes that see
-     * the user's sync pattern).
-     */
-    public static boolean isDaemonFailoverInEffect() {
-        return !isMoneroNodeOwn() && isDaemonFailover();
+    /** The saved Daemon Failover switch as stored: "true", "false" or null (never set). See {@link HelperFailover}. */
+    public static String getDaemonFailoverSetting() {
+        return getProperty(KEY_DAEMON_FAILOVER);
+    }
+
+    /** The saved list of the user's own Monero nodes (JSON array), or null. */
+    public static String getMoneroOwnNodes() {
+        return getProperty("moneroOwnNodes");
     }
 
     /** Trusted-daemon sync as it applies: the user's own node is always trusted. */
@@ -484,8 +498,8 @@ public class HelperProperties {
      * daemon when the active one drops. This switch is authoritative: off
      * means the configured daemon is PINNED, curated default or not.
      * Enabling it also opts a user-configured daemon into the curated
-     * fallbacks. Opt-in: unset means OFF (pinned), so a user's daemon is never
-     * swapped for, or joined by, other daemons unless they turned this on.
+     * fallbacks. This reads the saved switch only (unset = false here); what applies,
+     * including the default for a switch never set, is {@link HelperFailover}.
      */
     public static boolean isDaemonFailover() {
         return "true".equals(getProperty(KEY_DAEMON_FAILOVER));
@@ -496,10 +510,9 @@ public class HelperProperties {
      * server when the active one drops. This switch is authoritative: off
      * means the configured server is PINNED, curated default or not.
      * Enabling it also opts a user-configured server into the curated
-     * fallbacks. Independent of the daemon failover switch. Opt-in: unset
-     * means OFF, so a user's server is never swapped for, or joined by,
-     * other servers (which would see the wallet's addresses) unless they
-     * turned this on.
+     * fallbacks. Independent of the daemon failover switch. This reads the
+     * saved switch only (unset = false here); what applies, including the
+     * default for a switch never set, is {@link HelperFailover}.
      */
     public static boolean isElectrumFailover() {
         return "true".equals(getProperty(KEY_ELECTRUM_FAILOVER));
@@ -510,12 +523,14 @@ public class HelperProperties {
         return "true".equals(getProperty(KEY_ELECTRUM_SERVER_IS_OWN));
     }
 
-    /**
-     * Electrum failover as it applies: the user's own server is pinned, whatever the saved
-     * failover switch says, because a fallback would show every wallet address to a public server.
-     */
-    public static boolean isElectrumFailoverInEffect() {
-        return !isElectrumServerOwn() && isElectrumFailover();
+    /** The saved Electrum Failover switch as stored: "true", "false" or null (never set). See {@link HelperFailover}. */
+    public static String getElectrumFailoverSetting() {
+        return getProperty(KEY_ELECTRUM_FAILOVER);
+    }
+
+    /** The saved list of the user's own Electrum servers (JSON array), or null. */
+    public static String getElectrumOwnServers() {
+        return getProperty("electrumOwnServers");
     }
 
     /**

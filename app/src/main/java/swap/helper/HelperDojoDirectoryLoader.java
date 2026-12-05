@@ -4,10 +4,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.InetSocketAddress;
-import java.net.Proxy;
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
@@ -78,24 +74,17 @@ public final class HelperDojoDirectoryLoader {
         lastLiveAtMillis = 0;
     }
 
-    /** One GET through Tor. The hostname goes to the proxy unresolved, so nothing is looked up outside Tor. */
+    /**
+     * One GET through Tor. The host name goes to Tor unresolved (HelperTorHttp), so nothing is looked
+     * up outside Tor. Before, HttpURLConnection resolved it on this machine first.
+     */
     static String fetch(int socksPort) throws IOException {
-        Proxy tor = new Proxy(Proxy.Type.SOCKS, new InetSocketAddress("127.0.0.1", socksPort));
-        HttpURLConnection connection = (HttpURLConnection) URI.create(DIRECTORY_URL).toURL().openConnection(tor);
-        connection.setConnectTimeout(TIMEOUT_MILLIS);
-        connection.setReadTimeout(TIMEOUT_MILLIS);
-        connection.setRequestProperty("Accept", "application/json");
-        try {
-            int status = connection.getResponseCode();
-            if (status != 200) {
-                throw new IOException("Dojo Bay answered " + status);
-            }
-            try (InputStream in = connection.getInputStream()) {
-                return readLimited(in, MAX_BYTES);
-            }
-        } finally {
-            connection.disconnect();
+        HelperTorHttp.Response response = HelperTorHttp.request(socksPort, "GET", DIRECTORY_URL, null, null,
+                "application/json", TIMEOUT_MILLIS, MAX_BYTES);
+        if (response.status() != 200) {
+            throw new IOException("Dojo Bay answered " + response.status());
         }
+        return response.body();
     }
 
     static String readLimited(InputStream in, int maxBytes) throws IOException {

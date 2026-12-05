@@ -232,7 +232,7 @@ public class MainController extends BaseController implements StartupListener {
                     whirlpoolImage.setVisible(show);
                     whirlpoolImage.setManaged(show);
                     if (show) {
-                        javafx.scene.control.Tooltip.install(whirlpoolImage, new javafx.scene.control.Tooltip("Whirlpool mixing connected"));
+                        javafx.scene.control.Tooltip.install(whirlpoolImage, new javafx.scene.control.Tooltip("Whirlpool Connected"));
                     }
                 }
             });
@@ -264,11 +264,14 @@ public class MainController extends BaseController implements StartupListener {
             // discovery is a convenience; the curated list always works
         }
 
-        // Warn at once if the saved Electrum server or Monero node no longer answers.
+        // Warn if the selected Electrum server or Monero node does not answer: at start, then every 10 minutes
+        // while no swap runs (only a change is logged).
         try {
-            swap.helper.HelperSavedServerCheck.startInBackground(
+            swap.helper.HelperSavedServerCheck.startMonitor(
                     swap.helper.HelperNetwork.isTestnet(GUISwap.appSwap.getParams()),
-                    HelperProperties.electrumServer, HelperProperties.moneroDaemon,
+                    () -> GUISwap.appSwap == null ? null : GUISwap.appSwap.getElectrumServer(),
+                    () -> GUISwap.appSwap == null ? null : GUISwap.appSwap.getMoneroDaemon(),
+                    GUISwap::isSwapRunning,
                     line -> updateGui(() -> this.printSwapLogLn(LogType.INFO, line, false)));
         } catch (Throwable ignored) {
             // a convenience check

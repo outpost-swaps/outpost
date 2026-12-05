@@ -218,8 +218,10 @@ public class LiquidityController extends BaseController {
                 Image addressQrCode = new AddressQrCode(data.moneroAddress()).generateXmr();
                 xmrQR.setImage(addressQrCode);
                 Tooltip.install(xmrQR, new Tooltip("XMR Address"));
-            } catch (Exception e) {
-                System.err.println("Error generating QR Image: " + e.getMessage());
+            } catch (Exception | LinkageError e) {
+                // LinkageError too: the QR library fails to load (as an Error) when the runtime lacks jdk.charsets,
+                // and a missing QR code must never stop the rest of this update.
+                System.err.println("Error generating QR Image: " + e);
             }
 
             unlockedXmr.setText(fmtXmr(unlockedXmrBalance));
@@ -545,6 +547,16 @@ public class LiquidityController extends BaseController {
     private static String shortSwapId(String swapId) {
         if (swapId == null || swapId.length() <= 8) return swapId;
         return swapId.substring(0, 8) + "…";
+    }
+
+    /**
+     * The ASB's unfinished swaps: the larger of the live in-flight count and the count from its history
+     * (the live feed is empty until the ASB reports). Used before a Settings change restarts the ASB.
+     */
+    public static long unfinishedAsbSwaps() {
+        LiquidityController liquidity = instance;
+        if (liquidity == null) return 0;
+        return Math.max(liquidity.activeAsbSwaps.size(), liquidity.historyActiveSwaps);
     }
 
     public void updateAsbActivity(long total, long completed, long active, int successPercent) {

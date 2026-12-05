@@ -1,5 +1,12 @@
 use crate::network::tor_transport::{LoopbackOnly, TorDialOnlyTransport};
-use crate::network::transport::authenticate_and_multiplex;
+use crate::network::transport::{authenticate_and_multiplex_no_timeout, DIAL_TIMEOUT, ONION_DIAL_TIMEOUT};
+use futures::future::BoxFuture;
+use futures::FutureExt;
+use libp2p::core::transport::{DialOpts, ListenerId, TransportError, TransportEvent};
+use libp2p::multiaddr::Protocol;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
 use anyhow::Result;
 use libp2p::core::muxing::StreamMuxerBox;
 use libp2p::core::transport::{Boxed, OptionalTransport};
@@ -17,13 +24,13 @@ use libp2p::{dns, identity, tcp, PeerId, Transport};
 /// - Dial websocket (wss) multiaddrs when Tor is not in use, mirroring the ASB
 ///   transport: several public rendezvous points are only reachable via
 ///   `wss/443` on clearnet.
-/// The direct (non-Tor) arm of the transport chain.
+/// The direct (non-Tor) arm of the transport chain, for the buyer and the ASB alike.
 ///
 /// Without Tor everything may be dialed directly. With Tor only loopback may
 /// bypass it (a local ASB used for self-swap testing): every other address the
 /// Tor arm does not recognise (`/dns6`, `/dnsaddr`, ...) is refused instead of
 /// being resolved by the system resolver and dialed with the user's real IP.
-fn direct_transport<T>(transport: T, tor_enabled: bool) -> Boxed<T::Output>
+pub(crate) fn direct_transport<T>(transport: T, tor_enabled: bool) -> Boxed<T::Output>
 where
     T: Transport + Send + Unpin + 'static,
     T::Output: Send + 'static,
@@ -69,7 +76,119 @@ pub fn new(
         .or_transport(tcp_with_dns)
         .boxed();
 
-    authenticate_and_multiplex(transport, identity)
+    Ok(DialTimeoutByAddress::new(authenticate_and_multiplex_no_timeout(transport, identity)?).boxed())
+}
+
+fn is_onion(address: &libp2p::Multiaddr) -> bool {
+    address
+        .iter()
+        .any(|protocol| matches!(protocol, Protocol::Onion(..) | Protocol::Onion3(..)))
+}
+
+/// How long a dial to `address` may take before it counts as failed.
+fn dial_timeout_for(address: &libp2p::Multiaddr) -> Duration {
+    if is_onion(address) {
+        ONION_DIAL_TIMEOUT
+    } else {
+        DIAL_TIMEOUT
+    }
+}
+
+/// Times each outgoing dial by its address: an onion address gets [`ONION_DIAL_TIMEOUT`], every
+/// other one [`DIAL_TIMEOUT`]. One timeout for all made onion rendezvous points and sellers fail
+/// every time: their handshake over Tor does not fit in 20 s. The CLI does not listen; incoming
+/// upgrades pass through unchanged.
+struct DialTimeoutByAddress<O> {
+    inner: Boxed<O>,
+}
+
+impl<O> DialTimeoutByAddress<O> {
+    fn new(inner: Boxed<O>) -> Self {
+        Self { inner }
+    }
+}
+
+impl<O: Send + 'static> Transport for DialTimeoutByAddress<O> {
+    type Output = O;
+    type Error = std::io::Error;
+    type ListenerUpgrade = <Boxed<O> as Transport>::ListenerUpgrade;
+    type Dial = BoxFuture<'static, std::io::Result<O>>;
+
+    fn listen_on(
+        &mut self,
+        id: ListenerId,
+        addr: libp2p::Multiaddr,
+    ) -> Result<(), TransportError<Self::Error>> {
+        self.inner.listen_on(id, addr)
+    }
+
+    fn remove_listener(&mut self, id: ListenerId) -> bool {
+        self.inner.remove_listener(id)
+    }
+
+    fn dial(
+        &mut self,
+        addr: libp2p::Multiaddr,
+        opts: DialOpts,
+    ) -> Result<Self::Dial, TransportError<Self::Error>> {
+        let timeout = dial_timeout_for(&addr);
+        let dial = self.inner.dial(addr, opts)?;
+        Ok(async move {
+            match tokio::time::timeout(timeout, dial).await {
+                Ok(result) => result,
+                // Same wording as libp2p's own timeout, so logs read as before.
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Timeout has been reached",
+                )),
+            }
+        }
+        .boxed())
+    }
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<TransportEvent<Self::ListenerUpgrade, Self::Error>> {
+        Pin::new(&mut self.inner).poll(cx)
+    }
+}
+
+#[cfg(test)]
+mod dial_timeout_tests {
+    use super::*;
+    use libp2p::core::transport::memory::MemoryTransport;
+    use libp2p::core::transport::PortUse;
+    use libp2p::core::Endpoint;
+
+    #[test]
+    fn onion_addresses_get_the_longer_timeout() {
+        let onion: libp2p::Multiaddr =
+            "/onion3/m6rboz5lv4wxldgybgox4pr4s6xci3h2exi5nogxaox762xji2gokuad:8891".parse().unwrap();
+        let clearnet: libp2p::Multiaddr = "/dns4/discovery.eigenwallet.org/tcp/443/wss".parse().unwrap();
+        assert_eq!(dial_timeout_for(&onion), ONION_DIAL_TIMEOUT);
+        assert_eq!(dial_timeout_for(&clearnet), DIAL_TIMEOUT);
+        assert!(ONION_DIAL_TIMEOUT > DIAL_TIMEOUT);
+    }
+
+    /// A dial that never finishes ends at the timeout for its address.
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_dial_ends_at_its_address_timeout() {
+        let hanging = MemoryTransport::default()
+            .and_then(|_, _| futures::future::pending::<std::io::Result<()>>())
+            .boxed();
+        let mut transport = DialTimeoutByAddress::new(hanging);
+        let mut listener = MemoryTransport::default();
+        listener.listen_on(ListenerId::next(), "/memory/5512".parse().unwrap()).unwrap();
+        let opts = DialOpts { role: Endpoint::Dialer, port_use: PortUse::Reuse };
+
+        let started = tokio::time::Instant::now();
+        let dial = transport.dial("/memory/5512".parse().unwrap(), opts).unwrap();
+        let error = dial.await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(started.elapsed(), DIAL_TIMEOUT);
+        drop(listener);
+    }
 }
 
 #[cfg(test)]

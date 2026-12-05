@@ -15,7 +15,7 @@
     <rowConstraints>
         <RowConstraints vgrow="SOMETIMES" />
     </rowConstraints>
-    <VBox GridPane.columnIndex="0">
+    <VBox GridPane.columnIndex="0" spacing="12.0">
         <GridPane.margin>
             <Insets />
         </GridPane.margin>
@@ -23,17 +23,28 @@
             <children>
                 <VBox HBox.hgrow="ALWAYS">
                     <children>
-                        <Label styleClass="app-card-title" text="Swap History" textFill="#c0201a">
-                            <font>
-                                <Font name="Arial Bold" size="14.0" />
-                            </font>
+                        <HBox alignment="BASELINE_LEFT" spacing="10.0">
+                            <children>
+                                <Label styleClass="app-card-title" text="Swap History" textFill="#c0201a">
+                                    <font>
+                                        <Font name="Arial Bold" size="14.0" />
+                                    </font>
+                                </Label>
+                                <Region HBox.hgrow="ALWAYS" />
+                                <Label fx:id="historyFilterText" visible="false" textFill="#b0b0b0">
+                                    <font>
+                                        <Font name="Arial" size="12.0" />
+                                    </font>
+                                </Label>
+                                <Hyperlink fx:id="historyShowAll" visible="false" text="Show all" onAction="#onShowAllSwaps" style="-fx-padding: 0;" />
+                            </children>
                             <VBox.margin>
                                 <Insets bottom="6.0" />
                             </VBox.margin>
-                        </Label>
+                        </HBox>
                         <TableView fx:id="historyTable">
                             <columns>
-                                <TableColumn fx:id="swapIdColumn" editable="false" prefWidth="200.0" text="Swap ID" />
+                                <TableColumn fx:id="swapIdColumn" editable="false" prefWidth="110.0" text="Swap ID" />
                                 <TableColumn fx:id="dateColumn" editable="false" prefWidth="130.0" text="Date" />
                                 <TableColumn fx:id="statusColumn" editable="false" text="Status" />
                             </columns>
@@ -101,7 +112,7 @@
                                 <Font name="Arial Bold" size="14.0" />
                             </font>
                             <VBox.margin>
-                                <Insets bottom="6.0" top="12.0" />
+                                <Insets bottom="6.0" />
                             </VBox.margin>
                         </Label>
                         <TableView fx:id="asbHistoryTable" editable="true" VBox.vgrow="ALWAYS">
@@ -159,7 +170,7 @@
                         </VBox>
                     </children>
                     <HBox.margin>
-                        <Insets bottom="14.0" top="24.0" />
+                        <Insets bottom="14.0" top="12.0" />
                     </HBox.margin>
                 </StackPane>
             </children>

@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<?import javafx.geometry.*?>
+<?import javafx.scene.control.*?>
+<?import javafx.scene.layout.*?>
+<?import javafx.scene.text.*?>
+
+<VBox prefHeight="400.0" prefWidth="640.0" spacing="14.0" style="-fx-background-color: #0e0e0e;"
+      xmlns="http://javafx.com/javafx/17.0.2-ea" xmlns:fx="http://javafx.com/fxml/1"
+      fx:controller="swap.gui.controller.popups.PopupConfirmLock">
+    <padding>
+        <Insets bottom="20.0" left="24.0" right="24.0" top="20.0" />
+    </padding>
+    <children>
+        <VBox alignment="TOP_LEFT" spacing="4.0">
+            <children>
+                <Label fx:id="titleText" text="Confirm the swap" textFill="#e8e8e8">
+                    <font>
+                        <Font name="Arial Bold" size="22.0" />
+                    </font>
+                </Label>
+                <Label fx:id="subtitleText" text="" textFill="#919191" wrapText="true">
+                    <font>
+                        <Font name="Arial" size="12.0" />
+                    </font>
+                </Label>
+            </children>
+        </VBox>
+
+        <GridPane hgap="14.0" vgap="8.0" styleClass="app-card">
+            <columnConstraints>
+                <ColumnConstraints minWidth="110.0" prefWidth="110.0" />
+                <ColumnConstraints hgrow="ALWAYS" />
+            </columnConstraints>
+            <children>
+                <Label text="You lock" textFill="#919191" GridPane.rowIndex="0" GridPane.columnIndex="0" />
+                <Label fx:id="lockText" textFill="#e8e8e8" wrapText="true" GridPane.rowIndex="0" GridPane.columnIndex="1" />
+                <Label text="You receive" textFill="#919191" GridPane.rowIndex="1" GridPane.columnIndex="0" />
+                <Label fx:id="receiveText" textFill="#e8e8e8" wrapText="true" GridPane.rowIndex="1" GridPane.columnIndex="1" />
+                <Label text="Price" textFill="#919191" GridPane.rowIndex="2" GridPane.columnIndex="0" />
+                <Label fx:id="priceText" textFill="#e8e8e8" wrapText="true" GridPane.rowIndex="2" GridPane.columnIndex="1" />
+                <Label text="Seller" textFill="#919191" GridPane.rowIndex="3" GridPane.columnIndex="0" />
+                <Label fx:id="sellerText" textFill="#b0b0b0" wrapText="true" GridPane.rowIndex="3" GridPane.columnIndex="1" />
+            </children>
+        </GridPane>
+
+        <VBox spacing="6.0" styleClass="dialog-warning">
+            <children>
+                <Label text="CONFIRMING LOCKS YOUR BITCOIN" styleClass="dialog-warning-title" />
+                <Label fx:id="noteText" wrapText="true" styleClass="dialog-warning-body">
+                    <font>
+                        <Font name="Arial" size="12.0" />
+                    </font>
+                </Label>
+            </children>
+        </VBox>
+
+        <Region VBox.vgrow="ALWAYS" />
+
+        <HBox alignment="CENTER_RIGHT" spacing="10.0">
+            <children>
+                <Button fx:id="declineButton" mnemonicParsing="false" onAction="#onDecline" text="Cancel swap"
+                        styleClass="dialog-button-secondary" cancelButton="true" />
+                <Button fx:id="acceptButton" mnemonicParsing="false" onAction="#onAccept" text="Lock BTC"
+                        styleClass="dialog-button-danger" defaultButton="true" />
+            </children>
+        </HBox>
+    </children>
+</VBox>

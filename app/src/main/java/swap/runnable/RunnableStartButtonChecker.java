@@ -79,7 +79,9 @@ public class RunnableStartButtonChecker implements Runnable {
             }
 
             boolean enableStartButton = false;
-            boolean torIsReady = torClientIsRunning && torHiddenServiceIsRunning;
+            // Before unlock the network is unknown and the onion address waits for it (GUISwap.publishHiddenService);
+            // requiring it then would keep Tor "disconnected" and the unlock, which waits for Tor, blocked.
+            boolean torIsReady = torClientIsRunning && (torHiddenServiceIsRunning || !GUISwap.asbNetworkKnown());
             String torTooltip = torIsReady ? "Tor Connected" : "Tor Disconnected";
 
             updateGui(() -> {

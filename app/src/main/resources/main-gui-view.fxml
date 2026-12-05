@@ -32,143 +32,160 @@
 <!--                <Insets bottom="4.0" left="2.0" right="2.0" top="4.0" />-->
 <!--            </padding>-->
 <!--        </Label>-->
-        <HBox fx:id="navBar" alignment="CENTER_LEFT" GridPane.rowIndex="0">
+        <!-- Two halves like the pages below (contentPane padding 10, cards 5 from the middle): the tabs fill the
+             left half; the status icons start where the right-hand card's title starts (5 + card padding 10). -->
+        <GridPane fx:id="navBar" GridPane.rowIndex="0">
+            <columnConstraints>
+                <ColumnConstraints percentWidth="50.0" />
+                <ColumnConstraints percentWidth="50.0" />
+            </columnConstraints>
+            <rowConstraints>
+                <RowConstraints vgrow="ALWAYS" />
+            </rowConstraints>
             <children>
-                <Button fx:id="swapsNav" focusTraversable="false" maxHeight="1.7976931348623157E308" minHeight="40.0" mnemonicParsing="false" onAction="#swapsPage" prefHeight="40.0" prefWidth="110.0" text="Swaps">
-                    <HBox.margin>
-                        <Insets right="1.0" />
-                    </HBox.margin>
-                    <graphic>
-                        <FontAwesomeIconView fill="WHITE" glyphName="EXCHANGE" size="10">
-                            <font>
-                                <Font name="Arial Bold" size="14.0" />
-                            </font>
-                        </FontAwesomeIconView>
-                    </graphic>
-                    <font>
-                        <Font name="Arial Bold" size="13.0" />
-                    </font>
-                </Button>
-                <Button fx:id="liquidityNav" focusTraversable="false" maxHeight="1.7976931348623157E308" mnemonicParsing="false" onAction="#liquidityPage" prefHeight="40.0" prefWidth="110.0" text="Liquidity">
-                    <HBox.margin>
-                        <Insets right="1.0" />
-                    </HBox.margin>
-                    <graphic>
-                        <FontAwesomeIconView fill="WHITE" glyphName="BANK" size="10">
-                            <font>
-                                <Font name="Arial Bold" size="14.0" />
-                            </font>
-                        </FontAwesomeIconView>
-                    </graphic>
-                </Button>
-                <Button fx:id="historyNav" focusTraversable="false" maxHeight="1.7976931348623157E308" mnemonicParsing="false" onAction="#historyPage" prefHeight="40.0" prefWidth="110.0" text="History">
-                    <HBox.margin>
-                        <Insets right="1.0" />
-                    </HBox.margin>
-                    <graphic>
-                        <FontAwesomeIconView fill="WHITE" glyphName="LIST" size="10">
-                            <font>
-                                <Font name="Arial Bold" size="14.0" />
-                            </font>
-                        </FontAwesomeIconView>
-                    </graphic>
-                    <font>
-                        <Font name="Arial Bold" size="13.0" />
-                    </font>
-                </Button>
-                <Button fx:id="withdrawNav" focusTraversable="false" maxHeight="1.7976931348623157E308" mnemonicParsing="false" onAction="#withdrawPage" prefHeight="40.0" prefWidth="110.0" text="Withdraw">
-                    <graphic>
-                        <FontAwesomeIconView fill="WHITE" glyphName="SEND" size="10">
-                            <font>
-                                <Font name="Arial Bold" size="14.0" />
-                            </font>
-                        </FontAwesomeIconView>
-                    </graphic>
-                    <font>
-                        <Font name="Arial Bold" size="13.0" />
-                    </font>
-                    <HBox.margin>
-                        <Insets right="1.0" />
-                    </HBox.margin>
-                </Button>
-                <Button fx:id="settingsNav" focusTraversable="false" maxHeight="1.7976931348623157E308" mnemonicParsing="false" onAction="#settingsPage" prefHeight="40.0" prefWidth="110.0" text="Settings">
-                    <HBox.margin>
-                        <Insets />
-                    </HBox.margin>
-                    <graphic>
-                        <FontAwesomeIconView fill="WHITE" glyphName="COG" size="10">
-                            <font>
-                                <Font size="14.0" />
-                            </font>
-                        </FontAwesomeIconView>
-                    </graphic>
-                </Button>
-
-                <ImageView fx:id="torImage" fitHeight="20.0" fitWidth="20.0" preserveRatio="true">
-                    <image>
-                        <Image url="@images/tor.png" />
-                    </image>
-                    <viewport>
-                        <Rectangle2D width="256.0" />
-                    </viewport>
-                    <HBox.margin>
-                        <Insets left="10.0" />
-                    </HBox.margin>
-                </ImageView>
-
-                <FontAwesomeIconView fx:id="dojoStatusIcon" fill="#888888" glyphName="DATABASE" size="16">
-                    <HBox.margin><Insets left="6.0" /></HBox.margin>
-                </FontAwesomeIconView>
-
-                <ImageView fx:id="whirlpoolImage" fitHeight="20.0" fitWidth="20.0" preserveRatio="true" visible="false" managed="false">
-                    <image>
-                        <Image url="@images/whirlpool-logo.png" />
-                    </image>
-                    <viewport>
-                        <Rectangle2D width="256.0" />
-                    </viewport>
-                    <HBox.margin>
-                        <Insets left="6.0" />
-                    </HBox.margin>
-                </ImageView>
-
-                <FontAwesomeIconView fx:id="asbIcon" fill="WHITE" glyphName="BULLSEYE" size="20" visible="false" managed="false">
-                    <HBox.margin>
-                        <Insets left="6.0" />
-                    </HBox.margin>
-                </FontAwesomeIconView>
-
-                <Region HBox.hgrow="ALWAYS" />
-
-                <HBox fx:id="navSpotPriceChip" alignment="CENTER" visible="false" style="-fx-background-color: #171717; -fx-background-radius: 4; -fx-border-color: #8f1a14; -fx-border-radius: 4; -fx-padding: 3 10 4 10;">
+                <HBox alignment="CENTER_LEFT" GridPane.columnIndex="0">
                     <children>
-                        <VBox alignment="CENTER_LEFT" spacing="0.0">
-                            <children>
-                                <Label text="XMR SPOT" textFill="#9aa0a6">
+                        <Button fx:id="swapsNav" HBox.hgrow="ALWAYS" maxWidth="1.7976931348623157E308" focusTraversable="false" maxHeight="1.7976931348623157E308" minHeight="40.0" mnemonicParsing="false" onAction="#swapsPage" prefHeight="40.0" prefWidth="90.0" text="Swaps">
+                            <HBox.margin>
+                                <Insets right="1.0" />
+                            </HBox.margin>
+                            <graphic>
+                                <FontAwesomeIconView fill="WHITE" glyphName="EXCHANGE" size="10">
                                     <font>
-                                        <Font name="Arial Bold" size="9.0" />
+                                        <Font name="Arial Bold" size="14.0" />
                                     </font>
-                                </Label>
-                                <Label fx:id="navSpotPriceText" text="—" textFill="#e7eaf0">
+                                </FontAwesomeIconView>
+                            </graphic>
+                            <font>
+                                <Font name="Arial Bold" size="13.0" />
+                            </font>
+                        </Button>
+                        <Button fx:id="liquidityNav" HBox.hgrow="ALWAYS" maxWidth="1.7976931348623157E308" focusTraversable="false" maxHeight="1.7976931348623157E308" mnemonicParsing="false" onAction="#liquidityPage" prefHeight="40.0" prefWidth="90.0" text="Liquidity">
+                            <HBox.margin>
+                                <Insets right="1.0" />
+                            </HBox.margin>
+                            <graphic>
+                                <FontAwesomeIconView fill="WHITE" glyphName="BANK" size="10">
                                     <font>
-                                        <Font name="Menlo" size="14.0" />
+                                        <Font name="Arial Bold" size="14.0" />
                                     </font>
-                                </Label>
-                            </children>
-                        </VBox>
+                                </FontAwesomeIconView>
+                            </graphic>
+                        </Button>
+                        <Button fx:id="historyNav" HBox.hgrow="ALWAYS" maxWidth="1.7976931348623157E308" focusTraversable="false" maxHeight="1.7976931348623157E308" mnemonicParsing="false" onAction="#historyPage" prefHeight="40.0" prefWidth="90.0" text="History">
+                            <HBox.margin>
+                                <Insets right="1.0" />
+                            </HBox.margin>
+                            <graphic>
+                                <FontAwesomeIconView fill="WHITE" glyphName="LIST" size="10">
+                                    <font>
+                                        <Font name="Arial Bold" size="14.0" />
+                                    </font>
+                                </FontAwesomeIconView>
+                            </graphic>
+                            <font>
+                                <Font name="Arial Bold" size="13.0" />
+                            </font>
+                        </Button>
+                        <Button fx:id="withdrawNav" HBox.hgrow="ALWAYS" maxWidth="1.7976931348623157E308" focusTraversable="false" maxHeight="1.7976931348623157E308" mnemonicParsing="false" onAction="#withdrawPage" prefHeight="40.0" prefWidth="90.0" text="Withdraw">
+                            <graphic>
+                                <FontAwesomeIconView fill="WHITE" glyphName="SEND" size="10">
+                                    <font>
+                                        <Font name="Arial Bold" size="14.0" />
+                                    </font>
+                                </FontAwesomeIconView>
+                            </graphic>
+                            <font>
+                                <Font name="Arial Bold" size="13.0" />
+                            </font>
+                            <HBox.margin>
+                                <Insets right="1.0" />
+                            </HBox.margin>
+                        </Button>
+                        <Button fx:id="settingsNav" HBox.hgrow="ALWAYS" maxWidth="1.7976931348623157E308" focusTraversable="false" maxHeight="1.7976931348623157E308" mnemonicParsing="false" onAction="#settingsPage" prefHeight="40.0" prefWidth="90.0" text="Settings">
+                            <HBox.margin>
+                                <Insets />
+                            </HBox.margin>
+                            <graphic>
+                                <FontAwesomeIconView fill="WHITE" glyphName="COG" size="10">
+                                    <font>
+                                        <Font size="14.0" />
+                                    </font>
+                                </FontAwesomeIconView>
+                            </graphic>
+                        </Button>
                     </children>
-                    <HBox.margin>
-                        <Insets left="10.0" right="10.0" />
-                    </HBox.margin>
+                    <GridPane.margin>
+                        <Insets right="5.0" />
+                    </GridPane.margin>
+                </HBox>
+                <HBox alignment="CENTER_LEFT" GridPane.columnIndex="1">
+                    <children>
+                        <ImageView fx:id="torImage" fitHeight="20.0" fitWidth="20.0" preserveRatio="true">
+                            <image>
+                                <Image url="@images/tor.png" />
+                            </image>
+                            <viewport>
+                                <Rectangle2D width="256.0" />
+                            </viewport>
+                        </ImageView>
+
+                        <!-- Status icons after Tor: 17 px high (the round swirl 18, to look the same), 7 px between shapes (measured in JavaFX). -->
+                        <FontAwesomeIconView fx:id="dojoStatusIcon" fill="#888888" glyphName="DATABASE" size="17">
+                            <HBox.margin><Insets left="7.0" /></HBox.margin>
+                        </FontAwesomeIconView>
+
+                        <FontAwesomeIconView fx:id="asbIcon" fill="WHITE" glyphName="BANK" size="17" visible="false" managed="false">
+                            <HBox.margin>
+                                <Insets left="7.0" />
+                            </HBox.margin>
+                        </FontAwesomeIconView>
+
+                        <!-- Closer than 7 px: the swirl's open outer arc makes the same gap look wider. -->
+                        <ImageView fx:id="whirlpoolImage" fitHeight="18.0" fitWidth="18.0" preserveRatio="true" smooth="true" visible="false" managed="false">
+                            <image>
+                                <Image url="@images/ashigaru-whirlpool.png" />
+                            </image>
+                            <HBox.margin>
+                                <Insets left="4.75" />
+                            </HBox.margin>
+                        </ImageView>
+
+                        <Region HBox.hgrow="ALWAYS" />
+
+                        <!-- Fixed width: "0.00000000 BTC" in Menlo 14 is 118 px, + 10 padding each side + border, centred so both sides match; no right margin, so it
+                             ends where the card below ends. -->
+                        <HBox fx:id="navSpotPriceChip" alignment="CENTER" visible="false" minWidth="143.0" prefWidth="143.0" maxWidth="143.0" style="-fx-background-color: #171717; -fx-background-radius: 4; -fx-border-color: #8f1a14; -fx-border-radius: 4; -fx-padding: 3 10 4 10;">
+                            <children>
+                                <VBox alignment="CENTER_LEFT" spacing="0.0">
+                                    <children>
+                                        <Label text="XMR SPOT" textFill="#9aa0a6">
+                                            <font>
+                                                <Font name="Arial Bold" size="9.0" />
+                                            </font>
+                                        </Label>
+                                        <Label fx:id="navSpotPriceText" text="—" textFill="#e7eaf0" style="-fx-font-family: 'Menlo';">
+                                            <font>
+                                                <Font name="Menlo" size="14.0" />
+                                            </font>
+                                        </Label>
+                                    </children>
+                                </VBox>
+                            </children>
+                            <HBox.margin>
+                                <Insets left="10.0" />
+                            </HBox.margin>
+                        </HBox>
+                    </children>
+                    <padding>
+                        <Insets left="15.0" />
+                    </padding>
                 </HBox>
             </children>
             <padding>
-                <Insets bottom="4.0" left="4.0" right="4.0" top="4.0" />
+                <Insets bottom="4.0" left="10.0" right="10.0" top="4.0" />
             </padding>
-         <GridPane.margin>
-            <Insets />
-         </GridPane.margin>
-        </HBox>
+        </GridPane>
         <AnchorPane fx:id="contentPane" GridPane.rowIndex="1">
             <children>
             </children>

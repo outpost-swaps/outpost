@@ -23,10 +23,12 @@ public class HeartbeatTextTest {
 
     @Test
     public void thePreparingAndResumingLinesUseMinutes() {
-        assertEquals("Still preparing swap... 30s elapsed (Bitcoin wallet scan / Dojo / Monero setup, all over Tor).",
-                HeartbeatText.preparingSwap(30));
-        assertTrue(HeartbeatText.preparingSwap(90).startsWith("Still preparing swap... 1m 30s elapsed"));
-        assertTrue(HeartbeatText.preparingSwap(90).endsWith("slow Tor circuits can add a minute or two)."));
-        assertTrue(HeartbeatText.resumingSwap(120).startsWith("Still resuming swap... 2m elapsed"));
+        assertEquals("Still preparing swap... 30s", HeartbeatText.preparingSwap(30));
+        // the Tor note once, at the first minute, not in every line
+        assertEquals("Still preparing swap... 1m (everything goes over Tor; slow connections can add a minute or two)",
+                HeartbeatText.preparingSwap(60));
+        assertEquals("Still preparing swap... 1m 30s", HeartbeatText.preparingSwap(90));
+        assertEquals("Still resuming swap... 2m", HeartbeatText.resumingSwap(120));
+        assertTrue(HeartbeatText.resumingSwap(60).startsWith("Still resuming swap... 1m (loading the wallets"));
     }
 }

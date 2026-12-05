@@ -18,7 +18,7 @@ mod asb_quote_probe {
         let addr: Multiaddr = "/onion3/ubiamiotqmokfiidjingnx3cdlzyeo2tq4kbqoba5k6oqotknstfrgyd:9939/p2p/12D3KooWEMq58eksT5eJPookK5SGVkXaMSYuNMHdorKRoWYLyui8"
             .parse()
             .unwrap();
-        let sellers = internal_list_sellers_direct(vec![addr], 9155, identity)
+        let sellers = internal_list_sellers_direct(vec![addr], 9155, identity, &mut |_| {})
             .await
             .expect("direct probe failed");
         for seller in &sellers {

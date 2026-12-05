@@ -13,6 +13,11 @@ public record ListSellersResponse(List<Seller> sellers) {
         return new ListSellersResponse(new ArrayList<>());
     }
 
+    /** One seller as the native scan reports it the moment its quote arrives (one entry of {@code sellers}). */
+    public static ListSellersResponse fromSellerJson(String sellerJson) {
+        return fromJson(new JSONObject().put("sellers", new JSONArray().put(new JSONObject(sellerJson))).toString());
+    }
+
     public static ListSellersResponse fromJson(String json) {
         ArrayList<Seller> sellers = new ArrayList<>();
         JSONObject responseJson = new JSONObject(json);

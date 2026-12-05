@@ -26,7 +26,6 @@ use std::time::Duration;
 use swap::bitcoin::TxLock;
 use swap::cli::command::{parse_args_and_apply_defaults, Arguments, Command, ParseResult};
 use swap::cli::{list_sellers, EventLoop, SellerStatus};
-use swap::common::check_latest_version;
 use swap::env::Config;
 use swap::libp2p_ext::MultiAddrExt;
 use swap::network::quote::{BidQuote, ZeroQuoteReceived};
@@ -54,38 +53,6 @@ async fn main() -> Result<()> {
             std::process::exit(0);
         }
     };
-
-    let version_check_port = match &cmd {
-        Command::BuyXmr {
-            tor_socks5_port, ..
-        }
-        | Command::Resume {
-            tor_socks5_port, ..
-        }
-        | Command::ListSellers {
-            tor_socks5_port, ..
-        }
-        | Command::WithdrawBtc {
-            tor_socks5_port, ..
-        }
-        | Command::Balance {
-            tor_socks5_port, ..
-        }
-        | Command::CancelAndRefund {
-            tor_socks5_port, ..
-        }
-        | Command::ExportBitcoinWallet {
-            tor_socks5_port, ..
-        } => Some(*tor_socks5_port),
-        _ => None,
-    };
-    if let Some(tor_socks5_port) = version_check_port {
-        if tor_socks5_port != 0 {
-            if let Err(e) = check_latest_version(env!("CARGO_PKG_VERSION"), tor_socks5_port).await {
-                eprintln!("{}", e);
-            }
-        }
-    }
 
     match cmd {
         Command::BuyXmr {

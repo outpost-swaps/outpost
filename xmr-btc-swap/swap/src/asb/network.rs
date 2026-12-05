@@ -5,6 +5,7 @@ use crate::network::rendezvous::{self, XmrBtcNamespace};
 use crate::network::swap_setup::alice;
 use crate::network::swap_setup::alice::WalletSnapshot;
 use crate::network::transport::authenticate_and_multiplex;
+use crate::cli::transport::direct_transport;
 use crate::network::tor_transport::TorDialOnlyTransport;
 use crate::network::{encrypted_signature, quote, transfer_proof};
 use crate::protocol::alice::State3;
@@ -32,11 +33,18 @@ pub mod transport {
             None => OptionalTransport::none(),
         };
 
+        // With Tor, the direct arm only dials loopback, as on the buyer side. Without that guard an
+        // address the Tor arm does not take (`/dns6/...`, `/dnsaddr/...`, e.g. a rendezvous point
+        // typed in Settings) was looked up with the system resolver and dialed from the ASB's real
+        // IP. Listening is unaffected: buyers still reach the ASB.
+        let tor_enabled = maybe_tor_socks5_port.is_some();
+
         let tcp = tcp::tokio::Transport::new(tcp::Config::new().nodelay(true));
-        let tcp_with_dns = dns::tokio::Transport::system(tcp)?;
+        let tcp_with_dns = direct_transport(dns::tokio::Transport::system(tcp)?, tor_enabled);
 
         let ws_inner_tcp = tcp::tokio::Transport::new(tcp::Config::new().nodelay(true));
-        let ws_inner_tcp_dns = dns::tokio::Transport::system(ws_inner_tcp)?;
+        let ws_inner_tcp_dns =
+            direct_transport(dns::tokio::Transport::system(ws_inner_tcp)?, tor_enabled);
 
         // Match the CLI transport: WsConfig consumes ws/wss addresses before
         // the raw TCP/Tor transports see them, and its inner transport must
@@ -73,6 +81,36 @@ pub mod transport {
         async fn websocket_multiaddr_is_dialable_without_tor() {
             let ws_addr: Multiaddr = "/ip4/127.0.0.1/tcp/1/ws".parse().unwrap();
             assert!(make_transport(None).dial(ws_addr, dial_opts()).is_ok());
+        }
+
+        fn refused(transport: &mut Boxed<(PeerId, StreamMuxerBox)>, addr: &str) -> bool {
+            matches!(
+                transport.dial(addr.parse().unwrap(), dial_opts()),
+                Err(libp2p::core::transport::TransportError::MultiaddrNotSupported(_))
+            )
+        }
+
+        #[tokio::test]
+        async fn with_tor_an_address_tor_cannot_take_is_refused_not_dialed_directly() {
+            let mut transport = make_transport(Some(9150));
+            assert!(refused(&mut transport, "/dns6/rendezvous.example/tcp/443"));
+            assert!(refused(&mut transport, "/dnsaddr/rendezvous.example"));
+        }
+
+        #[tokio::test]
+        async fn with_tor_rendezvous_addresses_still_go_through_tor_and_loopback_stays_direct() {
+            let mut transport = make_transport(Some(9150));
+            assert!(!refused(&mut transport, "/dns4/rendezvous.example/tcp/443"));
+            assert!(!refused(&mut transport, "/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:1234"));
+            assert!(!refused(&mut transport, "/ip4/127.0.0.1/tcp/9939"));
+        }
+
+        #[tokio::test]
+        async fn with_tor_the_asb_can_still_listen() {
+            let mut transport = make_transport(Some(9150));
+            assert!(transport
+                .listen_on(libp2p::core::transport::ListenerId::next(), "/ip4/127.0.0.1/tcp/0".parse().unwrap())
+                .is_ok());
         }
 
         #[tokio::test]

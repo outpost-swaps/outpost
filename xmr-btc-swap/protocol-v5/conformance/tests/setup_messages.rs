@@ -93,12 +93,13 @@ fn message1_fee_fields_and_addresses_are_stable() {
 }
 
 #[test]
-fn setup_fee_limits_match_the_5_0_2_contract() {
+fn setup_fee_limits_match_the_5_0_6_contract() {
     use swap_core::bitcoin::{Amount, SwapFeeRate};
     use swap_machine_common::swap_fee_limits;
 
     let limits = swap_fee_limits(SwapFeeRate(5_000), Amount::from_sat(1_000_000)).unwrap();
-    assert_eq!(limits.min_rate, SwapFeeRate(2_500));
+    // One quarter of the estimate since Eigenwallet 5.0.6 (#1300); half in 5.0.2.
+    assert_eq!(limits.min_rate, SwapFeeRate(1_250));
     assert_eq!(limits.max_rate, SwapFeeRate(15_000));
     assert_eq!(limits.max_path_fee, Amount::from_sat(100_000));
 }

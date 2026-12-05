@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use jni::objects::JClass;
+use jni::objects::{JClass, JObject, JValue};
 use jni::sys::jstring;
 use jni::JNIEnv;
 use libp2p::Multiaddr;
@@ -25,6 +25,7 @@ pub async extern "system" fn Java_swap_lib_AppSwap_listSellers(
     env: JNIEnv,
     _class: JClass,
     list_sellers_request_json: jstring,
+    listener: JObject,
 ) -> jstring {
     let list_sellers_request_json_string =
         match util::get_string_value(&env, list_sellers_request_json) {
@@ -81,6 +82,7 @@ pub async extern "system" fn Java_swap_lib_AppSwap_listSellers(
         namespace,
         list_sellers_request.proxy_port,
         identity,
+        &mut |seller| report_quote(&env, listener, seller),
     )
     .await
     {
@@ -94,29 +96,65 @@ pub async extern "system" fn Java_swap_lib_AppSwap_listSellers(
     let result = ListSellersResult {
         sellers: sellers
             .into_iter()
-            .map(|seller| SellerData {
-                multiaddr: seller.multiaddr.to_string(),
-                status: match seller.status {
-                    internal_list_sellers::Status::Online(quote) => seller_data::Status {
-                        offline: false,
-                        price: quote.price.to_btc().to_string(),
-                        min_quantity: quote.min_quantity.to_btc().to_string(),
-                        max_quantity: quote.max_quantity.to_btc().to_string(),
-                        refund_policy: refund_policy_label(&quote.refund_policy),
-                    },
-                    internal_list_sellers::Status::Unreachable => seller_data::Status {
-                        offline: true,
-                        price: "".to_string(),
-                        min_quantity: "".to_string(),
-                        max_quantity: "".to_string(),
-                        refund_policy: "".to_string(),
-                    },
-                },
-            })
+            .map(seller_data_of)
             .rev()
             .collect(),
     };
     sellers_result_to_jstring(&env, &result)
+}
+
+fn seller_data_of(seller: internal_list_sellers::Seller) -> SellerData {
+    SellerData {
+        multiaddr: seller.multiaddr.to_string(),
+        status: match seller.status {
+            internal_list_sellers::Status::Online(quote) => seller_data::Status {
+                offline: false,
+                price: quote.price.to_btc().to_string(),
+                min_quantity: quote.min_quantity.to_btc().to_string(),
+                max_quantity: quote.max_quantity.to_btc().to_string(),
+                refund_policy: refund_policy_label(&quote.refund_policy),
+            },
+            internal_list_sellers::Status::Unreachable => seller_data::Status {
+                offline: true,
+                price: "".to_string(),
+                min_quantity: "".to_string(),
+                max_quantity: "".to_string(),
+                refund_policy: "".to_string(),
+            },
+        },
+    }
+}
+
+const ON_SELLER_QUOTED_METHOD: &str = "onSellerQuoted";
+const ON_SELLER_QUOTED_SIGNATURE: &str = "(Ljava/lang/String;)V";
+
+/// Hands one seller to the app the moment its quote arrives (`SellerQuoteListener.onSellerQuoted`, the
+/// same JSON as one entry of the final list). Runs on the calling Java thread: the scan is awaited there.
+/// Without a listener (null) nothing is sent; the final list still carries every seller.
+fn report_quote(env: &JNIEnv<'_>, listener: JObject<'_>, seller: &internal_list_sellers::Seller) {
+    if listener.is_null() {
+        return;
+    }
+    let json = match serde_json::to_string(&seller_data_of(seller.clone())) {
+        Ok(json) => json,
+        Err(error) => {
+            tracing::debug!(?error, "Failed to serialize a quoted seller");
+            return;
+        }
+    };
+    if let Ok(text) = env.new_string(json) {
+        let called = env.call_method(
+            listener,
+            ON_SELLER_QUOTED_METHOD,
+            ON_SELLER_QUOTED_SIGNATURE,
+            &[JValue::Object(JObject::from(text))],
+        );
+        if called.is_err() && env.exception_check().unwrap_or(false) {
+            // A failing listener must not end the scan: the final list still arrives.
+            let _ = env.exception_clear();
+        }
+        let _ = env.delete_local_ref(JObject::from(text));
+    }
 }
 
 fn refund_policy_label(policy: &swap::network::quote::RefundPolicyWire) -> String {
@@ -162,6 +200,7 @@ pub async extern "system" fn Java_swap_lib_AppSwap_listSellersDirect(
     env: JNIEnv,
     _class: JClass,
     list_sellers_direct_request_json: jstring,
+    listener: JObject,
 ) -> jstring {
     let request_json_string = match util::get_string_value(&env, list_sellers_direct_request_json) {
         Ok(value) => value,
@@ -198,7 +237,7 @@ pub async extern "system" fn Java_swap_lib_AppSwap_listSellersDirect(
         .collect();
 
     let sellers =
-        match internal_list_sellers_direct(maker_addresses, request.proxy_port, identity).await {
+        match internal_list_sellers_direct(maker_addresses, request.proxy_port, identity, &mut |seller| report_quote(&env, listener, seller)).await {
             Ok(value) => value,
             Err(error) => {
                 tracing::error!(?error, "Failed to list sellers directly");
@@ -209,25 +248,7 @@ pub async extern "system" fn Java_swap_lib_AppSwap_listSellersDirect(
     let result = ListSellersResult {
         sellers: sellers
             .into_iter()
-            .map(|seller| SellerData {
-                multiaddr: seller.multiaddr.to_string(),
-                status: match seller.status {
-                    internal_list_sellers::Status::Online(quote) => seller_data::Status {
-                        offline: false,
-                        price: quote.price.to_btc().to_string(),
-                        min_quantity: quote.min_quantity.to_btc().to_string(),
-                        max_quantity: quote.max_quantity.to_btc().to_string(),
-                        refund_policy: refund_policy_label(&quote.refund_policy),
-                    },
-                    internal_list_sellers::Status::Unreachable => seller_data::Status {
-                        offline: true,
-                        price: "".to_string(),
-                        min_quantity: "".to_string(),
-                        max_quantity: "".to_string(),
-                        refund_policy: "".to_string(),
-                    },
-                },
-            })
+            .map(seller_data_of)
             .rev()
             .collect(),
     };

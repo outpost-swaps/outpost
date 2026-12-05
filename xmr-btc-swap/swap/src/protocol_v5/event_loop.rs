@@ -82,8 +82,29 @@ pub struct BobEventLoop {
     /// connection can look connected locally while the maker cannot dial us;
     /// after five minutes force a fresh handshake.
     proof_wait_ticks: u32,
+    /// Fresh handshakes forced while waiting for the transfer proof: the first is logged at info,
+    /// the rest (one every 5 minutes during a long wait) at debug.
+    proof_handshakes: u32,
     redial_tick: tokio::time::Interval,
+    /// The redeem signature, held while there is no connection to the seller (sent once one is up).
+    /// Asking request-response to send it unconnected made it dial the seller itself; with the
+    /// re-dial below already dialing, libp2p refused that second dial and the request failed at once
+    /// ("Failed to dial the requested peer"), every time (mainnet swap 9eb1d760, 2026-11-30).
+    pending_encrypted_signature: Option<(encrypted_signature::Request, std::time::Instant)>,
+    /// When a quote request was held because the seller was not connected yet (sent once one is
+    /// up). Sent unconnected, request-response dials the seller itself; while our own dial was still
+    /// opening, libp2p refused that dial and the request failed in under a second (mainnet swap
+    /// 3e9771a2, 2026-12-04: the quote after the deposit, then a full restart of the swap start).
+    pending_quote_since: Option<std::time::Instant>,
 }
+
+/// How long a held quote request waits for a connection before the caller is told (its retry asks
+/// again). An onion dial may take up to `ONION_DIAL_TIMEOUT`.
+const QUOTE_CONNECT_WAIT: std::time::Duration = crate::network::transport::ONION_DIAL_TIMEOUT;
+
+/// How long a held redeem signature waits for a connection before the caller is told, so its own
+/// retry (which re-checks the cancel timelock first) keeps running.
+const ENCRYPTED_SIGNATURE_CONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Build the live taker swarm with Outpost's Tor/DNS/websocket transport.
 pub async fn new_bob_swarm(
@@ -96,7 +117,7 @@ pub async fn new_bob_swarm(
         identity,
         tor_socks5_port,
         TakerBehaviour {
-            quote: quote::bob(),
+            quote: quote::bob_with_timeout(BUYER_QUOTE_REQUEST_TIMEOUT),
             swap_setup: Behaviour::new(env_config, bitcoin_wallet),
             transfer_proof: transfer_proof::bob(),
             encrypted_signature: encrypted_signature::bob(),
@@ -162,7 +183,10 @@ impl BobEventLoop {
             seller_address,
             transfer_proof_received: false,
             proof_wait_ticks: 0,
+            proof_handshakes: 0,
             redial_tick: tokio::time::interval(std::time::Duration::from_secs(5)),
+            pending_encrypted_signature: None,
+            pending_quote_since: None,
         };
 
         let handle = BobEventLoopHandle {
@@ -178,6 +202,40 @@ impl BobEventLoop {
         (event_loop, handle)
     }
 
+    /// Dials the seller, unless a connection or a dial to it already exists. An onion dial takes longer
+    /// than the 5-second tick; starting another every tick meant one was always in flight, and libp2p
+    /// then refused the dial a request needed.
+    fn dial_seller_unless_dialing(&mut self) {
+        let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(self.alice)
+            .condition(libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing)
+            .addresses(vec![self.seller_address.clone()])
+            .build();
+        match self.swarm.dial(opts) {
+            Ok(()) => tracing::debug!(peer = %self.alice, "Dialing the seller"),
+            Err(libp2p::swarm::DialError::DialPeerConditionFalse(_)) => {}
+            Err(error) => tracing::warn!(peer = %self.alice, %error, "Failed to dial the seller"),
+        }
+    }
+
+    /// Sends the held quote request now that the seller is connected.
+    fn send_held_quote(&mut self) {
+        if self.pending_quote_since.take().is_some() {
+            tracing::info!(peer = %self.alice, "V5_BOB_QUOTE_SENT_ON_CONNECT");
+            self.swarm.behaviour_mut().quote.send_request(&self.alice, ());
+        }
+    }
+
+    /// Sends the held redeem signature now that the seller is connected.
+    fn send_held_encrypted_signature(&mut self) {
+        if let Some((request, _)) = self.pending_encrypted_signature.take() {
+            tracing::info!(peer = %self.alice, "V5_BOB_ENCSIG_SENT_ON_CONNECT");
+            self.swarm
+                .behaviour_mut()
+                .encrypted_signature
+                .send_request(&self.alice, request);
+        }
+    }
+
     pub async fn run(mut self) {
         loop {
             tokio::select! {
@@ -187,6 +245,12 @@ impl BobEventLoop {
                     // reason (refused, SOCKS failure, timeout) is in this event.
                     if let SwarmEvent::OutgoingConnectionError { peer_id, error, .. } = &event {
                         tracing::warn!(?peer_id, %error, "V5_BOB_DIAL_ERROR");
+                    }
+                    if let SwarmEvent::ConnectionEstablished { peer_id, .. } = &event {
+                        if *peer_id == self.alice {
+                            self.send_held_quote();
+                            self.send_held_encrypted_signature();
+                        }
                     }
                     let SwarmEvent::Behaviour(result) = event else {
                         continue;
@@ -208,6 +272,13 @@ impl BobEventLoop {
                                 }
                                 libp2p::request_response::Event::OutboundFailure { error, .. } => {
                                     tracing::warn!(%error, "V5_BOB_QUOTE_OUTBOUND_FAILURE");
+                                    if drop_connection_after_quote_failure(&error) {
+                                        // The connection carried no answer: let the next request
+                                        // dial a new one (a new Tor circuit) instead of asking
+                                        // again over the same stuck one. Only quotes use it
+                                        // before setup, so nothing else is cut off.
+                                        let _ = self.swarm.disconnect_peer_id(self.alice);
+                                    }
                                     if let Some(responder) = self.quote_responder.take() {
                                         let _ = responder.respond(Err(anyhow!(
                                             "quote request failed: {error}"
@@ -315,7 +386,41 @@ impl BobEventLoop {
                         }
                     }
                 }
-                _ = self.redial_tick.tick(), if !self.transfer_proof_received => {
+                _ = self.redial_tick.tick(), if !self.transfer_proof_received || self.pending_encrypted_signature.is_some() || self.pending_quote_since.is_some() => {
+                    if let Some(since) = self.pending_quote_since {
+                        if self.swarm.is_connected(&self.alice) {
+                            self.send_held_quote();
+                        } else if since.elapsed() >= QUOTE_CONNECT_WAIT {
+                            self.pending_quote_since = None;
+                            tracing::warn!(peer = %self.alice, "V5_BOB_QUOTE_NO_CONNECTION: no connection to the seller within {} s", QUOTE_CONNECT_WAIT.as_secs());
+                            if let Some(responder) = self.quote_responder.take() {
+                                let _ = responder.respond(Err(anyhow!(
+                                    "quote request failed: no connection to the seller within {} s",
+                                    QUOTE_CONNECT_WAIT.as_secs()
+                                )));
+                            }
+                        } else {
+                            self.dial_seller_unless_dialing();
+                        }
+                    }
+                    if self.pending_encrypted_signature.is_some() {
+                        if self.swarm.is_connected(&self.alice) {
+                            self.send_held_encrypted_signature();
+                        } else if self.pending_encrypted_signature.as_ref().is_some_and(|(_, since)| since.elapsed() >= ENCRYPTED_SIGNATURE_CONNECT_WAIT) {
+                            self.pending_encrypted_signature = None;
+                            tracing::warn!(peer = %self.alice, "V5_BOB_ENCSIG_NO_CONNECTION: no connection to the seller within 3 minutes");
+                            if let Some(responder) = self.encrypted_signature_responder.take() {
+                                let _ = responder.respond(Err(anyhow!(
+                                    "encrypted signature not sent: no connection to the seller within 3 minutes"
+                                )));
+                            }
+                        } else {
+                            self.dial_seller_unless_dialing();
+                        }
+                        if self.transfer_proof_received {
+                            continue;
+                        }
+                    }
                     // The maker pushes the transfer proof Outbound-only and
                     // buffers it until a connection to us exists. The setup
                     // connection can drop during long confirmation waits, so
@@ -323,26 +428,27 @@ impl BobEventLoop {
                     if self.swarm.is_connected(&self.alice) {
                         self.proof_wait_ticks += 1;
                         if self.proof_wait_ticks >= 60 {
-                            tracing::warn!(
-                                peer = %self.alice,
-                                "No transfer proof after 5 minutes on an existing connection; forcing a fresh handshake"
-                            );
+                            // Normal while the seller waits for confirmations, so not a warning, and
+                            // logged once: a 100-minute wait wrote 19 warnings (2026-11-30).
+                            self.proof_handshakes += 1;
+                            if self.proof_handshakes == 1 {
+                                tracing::info!(
+                                    peer = %self.alice,
+                                    "No transfer proof after 5 minutes on an existing connection; forcing a fresh handshake (repeats every 5 minutes, logged at debug)"
+                                );
+                            } else {
+                                tracing::debug!(
+                                    peer = %self.alice,
+                                    handshakes = self.proof_handshakes,
+                                    "Still no transfer proof; forcing another fresh handshake"
+                                );
+                            }
                             let _ = self.swarm.disconnect_peer_id(self.alice);
                             self.proof_wait_ticks = 0;
                         }
                     } else {
                         self.proof_wait_ticks = 0;
-                        match self.swarm.dial(self.seller_address.clone()) {
-                            Ok(_) => tracing::debug!(
-                                peer = %self.alice,
-                                "Re-dialing seller while waiting for the transfer proof"
-                            ),
-                            Err(error) => tracing::warn!(
-                                peer = %self.alice,
-                                error = %error,
-                                "Failed to re-dial seller for transfer proof delivery"
-                            ),
-                        }
+                        self.dial_seller_unless_dialing();
                     }
                 }
                 request = self.quote_requests.recv() => {
@@ -350,10 +456,16 @@ impl BobEventLoop {
                         break;
                     };
                     self.quote_responder = Some(responder);
-                    self.swarm
-                        .behaviour_mut()
-                        .quote
-                        .send_request(&self.alice, ());
+                    if self.swarm.is_connected(&self.alice) {
+                        self.swarm
+                            .behaviour_mut()
+                            .quote
+                            .send_request(&self.alice, ());
+                    } else {
+                        tracing::info!(peer = %self.alice, "V5_BOB_QUOTE_HELD: no connection to the seller yet; asking once connected");
+                        self.pending_quote_since = Some(std::time::Instant::now());
+                        self.dial_seller_unless_dialing();
+                    }
                 }
                 request = self.transfer_proof_acks.recv() => {
                     let Ok(((), responder)) = request else {
@@ -375,10 +487,16 @@ impl BobEventLoop {
                         break;
                     };
                     self.encrypted_signature_responder = Some(responder);
-                    self.swarm
-                        .behaviour_mut()
-                        .encrypted_signature
-                        .send_request(&self.alice, request);
+                    if self.swarm.is_connected(&self.alice) {
+                        self.swarm
+                            .behaviour_mut()
+                            .encrypted_signature
+                            .send_request(&self.alice, request);
+                    } else {
+                        tracing::info!(peer = %self.alice, "V5_BOB_ENCSIG_HELD: no connection to the seller yet; sending once connected");
+                        self.pending_encrypted_signature = Some((request, std::time::Instant::now()));
+                        self.dial_seller_unless_dialing();
+                    }
                 }
                 request = self.new_swaps.recv() => {
                     let Ok((swap, responder)) = request else {
@@ -423,6 +541,19 @@ impl BobEventLoop {
             }
         }
     }
+}
+
+/// How long the buyer waits for a seller's quote before asking again. A seller answers in 1-3 s
+/// over Tor (testnet swaps, 2026-11); 60 s (the protocol default) only added waiting when a Tor
+/// circuit had stopped carrying anything (2026-11-27: one timed-out request, then a 60 s pause and
+/// a full restart). The buy flow asks up to three times (`buy_xmr_v5::QUOTE_ATTEMPTS`).
+pub const BUYER_QUOTE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Whether a failed quote request should drop the connection so the next one dials afresh: a
+/// timeout or a connection that broke, not a seller that refused the protocol.
+pub(crate) fn drop_connection_after_quote_failure(error: &libp2p::request_response::OutboundFailure) -> bool {
+    use libp2p::request_response::OutboundFailure;
+    matches!(error, OutboundFailure::Timeout | OutboundFailure::ConnectionClosed | OutboundFailure::Io(_))
 }
 
 impl BobEventLoopHandle {

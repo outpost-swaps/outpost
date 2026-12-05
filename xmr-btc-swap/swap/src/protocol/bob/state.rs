@@ -284,7 +284,7 @@ impl State1 {
         let tx_refund =
             bitcoin::TxRefund::new(&tx_cancel, &self.refund_address, self.tx_refund_fee)?;
 
-        bitcoin::verify_sig(&self.A, &tx_cancel.digest(), &msg.tx_cancel_sig)?;
+        bitcoin::verify_sig_disallow_high_s(&self.A, &tx_cancel.digest(), &msg.tx_cancel_sig)?;
         bitcoin::verify_encsig(
             self.A,
             bitcoin::PublicKey::from(self.s_b.to_secpfun_scalar()),

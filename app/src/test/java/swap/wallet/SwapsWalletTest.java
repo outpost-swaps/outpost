@@ -74,6 +74,33 @@ public class SwapsWalletTest {
     }
 
     @Test
+    public void btcAmountsAlwaysShowEightDecimals() {
+        // The withdraw window showed a 990 sat fee as "0.0000099 BTC".
+        assertEquals("0.00000990", SwapsWallet.toBtcString(Coin.valueOf(990)));
+        assertEquals("0.00000000", SwapsWallet.toBtcString(Coin.ZERO));
+        assertEquals("0.00098461", SwapsWallet.toBtcString(Coin.valueOf(98_461)));
+        assertEquals("1.00000000", SwapsWallet.toBtcString(Coin.COIN));
+    }
+
+    @Test
+    public void theWalletCarriesTheSeedEntropyWhirlpoolNeeds() {
+        // Whirlpool hashes these bytes into its wallet id; null made mixing fail to start (2026-12-03).
+        SwapsWallet wallet = buildTestWallet();
+        assertNotNull(wallet.getHdWallet().getSeed());
+        assertEquals("00000000000000000000000000000000", Hex.toHexString(wallet.getHdWallet().getSeed()));
+    }
+
+    @Test
+    public void theSeedEntropyDoesNotChangeAnyKey() {
+        com.samourai.wallet.hd.HD_Wallet withoutSeed =
+                new com.samourai.wallet.hd.HD_Wallet(84, TEST_MNEMONIC, TestNet3Params.get(), null, "");
+        SwapsWallet wallet = buildTestWallet();
+        assertEquals(withoutSeed.getAccount(0).xpubstr(), wallet.getHdWallet().getAccount(0).xpubstr());
+        assertEquals(withoutSeed.getAccount(1).xpubstr(), wallet.getHdWallet().getAccount(1).xpubstr());
+        assertEquals(withoutSeed.getAccount(2147483646).xpubstr(), wallet.getHdWallet().getAccount(2147483646).xpubstr());
+    }
+
+    @Test
     public void getAccountPubs_includesAllConfiguredDepositAddressTypes() {
         SwapsWallet wallet = buildTestWallet();
         assertEquals(3, wallet.getAccountPubs(WhirlpoolAccount.DEPOSIT).size());

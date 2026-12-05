@@ -524,6 +524,7 @@ mod headless_setup_tests {
             fee_limits,
             bitcoin_refund_address: bob_wallet.new_address().await?,
             quoted_price: Amount::from_btc(0.01)?,
+            quoted_deposit_ratio: rust_decimal::Decimal::ZERO,
         };
 
         let bob_future =
@@ -605,6 +606,7 @@ mod headless_setup_tests {
                 fee_limits,
                 bitcoin_refund_address: bob_wallet.new_address().await?,
                 quoted_price: Amount::from_btc(0.01)?,
+                quoted_deposit_ratio: rust_decimal::Decimal::ZERO,
             },
         );
 
@@ -706,6 +708,17 @@ mod headless_setup_tests {
     /// Runs one setup in which the maker prices at `maker_rate` and the buyer acts on a quote of
     /// `quoted_price`, both in BTC per XMR.
     async fn setup_with_rates(maker_rate: Amount, quoted_price: Amount) -> anyhow::Result<SetupOutcome> {
+        setup_with(maker_rate, quoted_price, Amount::ZERO, rust_decimal::Decimal::ZERO).await
+    }
+
+    /// [`setup_with_rates`], with the anti-spam deposit the maker asks for and the deposit ratio
+    /// of the refund policy the buyer was quoted.
+    async fn setup_with(
+        maker_rate: Amount,
+        quoted_price: Amount,
+        maker_deposit: Amount,
+        quoted_deposit_ratio: rust_decimal::Decimal,
+    ) -> anyhow::Result<SetupOutcome> {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let config = Regtest::get_config();
@@ -730,7 +743,7 @@ mod headless_setup_tests {
         >(1, Duration::from_secs(30));
         tokio::spawn(async move {
             let (_, responder) = snapshot_receiver.recv().await?;
-            responder.respond((snapshot, Amount::ZERO, false))?;
+            responder.respond((snapshot, maker_deposit, false))?;
             Ok::<_, anyhow::Error>(())
         });
 
@@ -766,6 +779,7 @@ mod headless_setup_tests {
             fee_limits,
             bitcoin_refund_address: bob_wallet.new_address().await?,
             quoted_price,
+            quoted_deposit_ratio,
         };
         let bob_future = bob::run_swap_setup(bob_io.compat(), bob_swap, config, bob_wallet.clone());
         let alice_future = alice::run_swap_setup(
@@ -864,4 +878,25 @@ mod headless_setup_tests {
         assert!(outcome.bob_rejected, "{:?}", outcome.bob.as_ref().err());
         Ok(())
     }
+
+    #[tokio::test]
+    async fn a_maker_that_quoted_a_full_refund_but_asks_for_a_deposit_is_refused() -> anyhow::Result<()> {
+        // 10% of the 500,000 sat swap: inside the general 20% cap, so it was accepted before.
+        let outcome = setup_with(btc(0.01), btc(0.01), Amount::from_sat(50_000), rust_decimal::Decimal::ZERO).await?;
+        assert!(outcome.bob_rejected, "{:?}", outcome.bob.as_ref().err());
+        let message = outcome.bob.err().unwrap();
+        assert!(message.contains("deposit"), "{message}");
+        assert!(!outcome.lock_inputs_checked, "nothing may be reserved or signed");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_maker_asking_for_exactly_its_quoted_deposit_is_accepted() -> anyhow::Result<()> {
+        // 2% of 500,000 sat
+        let outcome = setup_with(btc(0.01), btc(0.01), Amount::from_sat(10_000), rust_decimal::Decimal::new(2, 2)).await?;
+        let state2 = outcome.bob.map_err(anyhow::Error::msg)?;
+        assert_eq!(state2.btc_amnesty_amount, Some(Amount::from_sat(10_000)));
+        Ok(())
+    }
+
 }

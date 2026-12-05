@@ -1,6 +1,23 @@
 package swap.model;
 
-public record SwapData(String swapId, String status, String date) {
+/**
+ * One swap in History. {@code seller} is the seller's address, or "" when it is not recorded (and on the
+ * ASB side); {@code sats} and {@code xmrPico} are the swap's amounts, 0 when not recorded.
+ */
+public record SwapData(String swapId, String status, String date, String seller, long sats, long xmrPico) {
+
+    public SwapData(String swapId, String status, String date) {
+        this(swapId, status, date, "", 0, 0);
+    }
+
+    public SwapData(String swapId, String status, String date, String seller) {
+        this(swapId, status, date, seller, 0, 0);
+    }
+
+    /** The first 8 characters of the swap id, as History shows it; the full id is in the hover and Copy. */
+    public String shortSwapId() {
+        return swapId == null ? "" : swapId.length() > 8 ? swapId.substring(0, 8) : swapId;
+    }
 
     public String getStatus() {
         return status;

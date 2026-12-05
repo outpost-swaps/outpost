@@ -13,6 +13,11 @@ use std::collections::{HashSet, VecDeque};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+/// Re-register no sooner than half of this, whatever TTL the rendezvous point grants: a point that
+/// answered with a TTL of 0 or a few seconds made us re-register in a tight loop (Eigenwallet 5.0.5,
+/// fb70263a).
+const MIN_TTL: Duration = Duration::from_secs(7_200);
+
 // TODO: This could use notice to recursively discover other rendezvous nodes
 // TODO: Get the tests working again
 pub struct Behaviour {
@@ -242,8 +247,8 @@ impl NetworkBehaviour for Behaviour {
 
                     self.registered.insert(rendezvous_node.clone());
 
-                    // Schedule a re-registration after half of the TTL
-                    let half_of_ttl = Duration::from_secs(ttl) / 2;
+                    // Schedule a re-registration after half of the TTL (at least half of MIN_TTL)
+                    let half_of_ttl = re_register_delay(ttl);
                     self.pending_to_dispatch.insert(
                         rendezvous_node.clone(),
                         tokio::time::sleep(half_of_ttl).boxed(),
@@ -378,6 +383,33 @@ impl NetworkBehaviour for Behaviour {
 }
 
 // TODO: Add a test that ensures we re-register after some time
+fn re_register_delay(ttl: u64) -> Duration {
+    Duration::from_secs(ttl).max(MIN_TTL) / 2
+}
+
+#[cfg(test)]
+mod re_register_delay_tests {
+    use super::*;
+
+    #[test]
+    fn re_register_delay_clamps_zero_and_small_ttl_to_half_min_ttl() {
+        let expected = MIN_TTL / 2;
+        assert_eq!(expected, Duration::from_secs(3_600));
+
+        assert_eq!(re_register_delay(0), expected);
+        assert_eq!(re_register_delay(1), expected);
+        assert_eq!(re_register_delay(60), expected);
+        assert_eq!(re_register_delay(MIN_TTL.as_secs() - 1), expected);
+        assert_eq!(re_register_delay(MIN_TTL.as_secs()), expected);
+    }
+
+    #[test]
+    fn re_register_delay_uses_half_ttl_above_min_ttl() {
+        assert_eq!(re_register_delay(14_400), Duration::from_secs(7_200));
+        assert_eq!(re_register_delay(72_000), Duration::from_secs(36_000));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

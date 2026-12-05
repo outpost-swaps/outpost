@@ -286,14 +286,17 @@ public class WithdrawController extends BaseController {
                 Map<String, Integer> estimates = swapsWallet.fetchFeeEstimates();
                 if (estimates == null || estimates.isEmpty()) return;
                 feeEstimates = estimates;
-                Platform.runLater(WithdrawController.this::updateFeeButtonLabels);
-                Integer satPerVb = estimates.get("0.99");
-                if (satPerVb == null) return;
                 Platform.runLater(() -> {
+                    updateFeeButtonLabels();
+                    // The field must say what the highlighted button says. It used to be filled only
+                    // when empty, so a refetch (switching the account) relabelled "99%" to 1 sat while
+                    // the field kept the earlier 2, and the withdrawal paid 2 (2026-11-28, 2819c55d).
                     String current = btcFeeTextField.getText();
-                    if (current == null || current.isEmpty()) {
-                        btcFeeTextField.setText(String.valueOf(satPerVb));
-                        selectFeeButton(feeEstimate99Button);
+                    boolean empty = current == null || current.isEmpty();
+                    String text = feeFieldAfterEstimates(targetOf(empty ? feeEstimate99Button : selectedFeeButton), estimates);
+                    if (text != null) {
+                        btcFeeTextField.setText(text);
+                        if (empty) selectFeeButton(feeEstimate99Button);
                     }
                 });
             } catch (Exception e) {
@@ -319,6 +322,41 @@ public class WithdrawController extends BaseController {
         if (button == null) return;
         String confidence = button.getText().split("\n")[0];
         button.setText(confidence + "\n" + (satPerVb == null ? "– sat" : satPerVb + " sat"));
+    }
+
+    /** The estimate key behind a fee button, or null for the manual button (or none). */
+    private String targetOf(Button button) {
+        if (button == null) return null;
+        if (button == feeEstimate99Button) return "0.99";
+        if (button == feeEstimate50Button) return "0.5";
+        if (button == feeEstimate10Button) return "0.1";
+        return null;
+    }
+
+    /**
+     * What the fee field should say after fresh estimates arrive, or null to leave it alone. A selected
+     * 99%/50%/10% source follows its new rate (also when the field is empty: 99% is the default); a fee the
+     * user typed (manual, target null) is never overwritten.
+     */
+    static String feeFieldAfterEstimates(String selectedTarget, Map<String, Integer> estimates) {
+        if (selectedTarget == null || estimates == null) return null;
+        Integer satPerVb = estimates.get(selectedTarget);
+        if (satPerVb == null) return null;
+        return String.valueOf(satPerVb);
+    }
+
+    /**
+     * Last check before a withdrawal is prepared: when a 99%/50%/10% button is highlighted, the fee field must
+     * hold that button's rate. Returns the warning to show, or null when they agree (or the fee is manual).
+     * The field is what gets paid, so a mismatch is refused rather than sent.
+     */
+    static String feeMismatch(String selectedTarget, Map<String, Integer> estimates, long feeRate) {
+        if (selectedTarget == null || estimates == null) return null;
+        Integer shown = estimates.get(selectedTarget);
+        if (shown == null || shown == feeRate) return null;
+        String label = Math.round(Double.parseDouble(selectedTarget) * 100) + "%";
+        return "The fee field says " + feeRate + " sat/vB but the highlighted " + label + " estimate is " + shown
+                + " sat/vB. Click the fee button again, or choose Manual to pay " + feeRate + " sat/vB.";
     }
 
     // Highlights the active fee source: the selected button gets the oxblood
@@ -408,7 +446,7 @@ public class WithdrawController extends BaseController {
                     utxoRows.setAll(rows);
                     updateSelectionSummary();
                     selectedAccountBalance.setText("Balance: "
-                            + Coin.valueOf(sats).toPlainString() + " BTC  (" + count
+                            + swap.wallet.SwapsWallet.toBtcString(Coin.valueOf(sats)) + " BTC  (" + count
                             + (count == 1 ? " UTXO)" : " UTXOs)"));
                 });
             } catch (Exception e) {
@@ -430,18 +468,21 @@ public class WithdrawController extends BaseController {
                 count++;
             }
         }
-        utxoSelectionSummary.setText(count + " selected, " + Coin.valueOf(sumSats).toPlainString() + " BTC");
+        utxoSelectionSummary.setText(count + " selected, " + swap.wallet.SwapsWallet.toBtcString(Coin.valueOf(sumSats)) + " BTC");
         if (sendAllMode) updateSendAllText();
         else sendAllButton.setText(sendAllIdleLabel());
     }
 
-    /** "Send All" sweeps the account; with UTXOs ticked it sweeps only those, and the label says so. */
+    /**
+     * "Send All" sweeps the account; with UTXOs ticked it sweeps only those, and the label says so. Short enough
+     * for its column (one fifth of the card): "Send Selected (1)" was cut to "Send Select..." (2026-11-28).
+     */
     private String sendAllIdleLabel() {
         int count = 0;
         for (UtxoRow row : utxoRows) {
             if (row.isSelected()) count++;
         }
-        return count > 0 ? "Send Selected (" + count + ")" : "Send All";
+        return count > 0 ? "Sweep (" + count + ")" : "Send All";
     }
 
     /** Reflects the sweep scope in the (disabled) amount field while Send All is on. */
@@ -483,6 +524,10 @@ public class WithdrawController extends BaseController {
 
     @FXML
     public void onWithdrawButtonClick(ActionEvent actionEvent) {
+        // Read the fee source on the FX thread, at the moment of the click.
+        final String feeTargetAtClick = targetOf(selectedFeeButton);
+        final Map<String, Integer> estimatesAtClick = feeEstimates;
+        final String feeRateAtClick = btcFeeTextField.getText();
         GUISwap.executorService.submit(() -> {
             try {
                 String addressString = btcAddressTextField.getText();
@@ -505,7 +550,7 @@ public class WithdrawController extends BaseController {
                     }
                     amount = Coin.parseCoin(amountString);
                 }
-                String feeRateString = btcFeeTextField.getText();
+                String feeRateString = feeRateAtClick;
                 if (feeRateString == null || feeRateString.trim().isEmpty()) {
                     MainController.getInstance().printSwapLogLn(LogType.WARN,
                             "Select a fee estimate or enter a fee rate before withdrawing.", false);
@@ -522,6 +567,11 @@ public class WithdrawController extends BaseController {
                 if (feeRate <= 0) {
                     MainController.getInstance().printSwapLogLn(LogType.WARN,
                             "Fee rate must be greater than 0 sat/vB.", false);
+                    return;
+                }
+                String mismatch = feeMismatch(feeTargetAtClick, estimatesAtClick, feeRate);
+                if (mismatch != null) {
+                    MainController.getInstance().printSwapLogLn(LogType.WARN, mismatch, false);
                     return;
                 }
 

@@ -111,15 +111,23 @@ async fn bob_setup_completes_with_outpost_wallet_and_persists_state() -> Result<
         bob_state2.clone(),
         core::monero::BlockHeight { height: 0 },
         &bob_wallet,
+        std::time::Duration::from_secs(600),
     )
     .await?;
     assert_eq!(prepared_state3.tx_lock_id(), bob_state3.tx_lock_id());
     assert_eq!(prepared_tx.compute_txid(), bob_state3.tx_lock_id());
     let prepared: Option<db::bob::Bob> = database.load_protocol_v5_state(swap_id, "bob").await?;
-    assert!(matches!(
-        prepared,
-        Some(db::bob::Bob::BtcLockReadyToPublish { .. })
-    ));
+    // The lock is saved with a deadline (half the seller's 10-minute wait) and as never sent.
+    let Some(db::bob::Bob::BtcLockReadyToPublish {
+        publish_deadline: Some(deadline),
+        broadcast_attempted: false,
+        ..
+    }) = prepared
+    else {
+        panic!("expected an unsent lock with a deadline, got {prepared:?}");
+    };
+    let expected = crate::protocol_v5::bob::now_unix() + 300;
+    assert!((expected - 5..=expected).contains(&deadline), "deadline {deadline}, expected about {expected}");
 
     let recovered = loaded.expect("persisted Bob state");
     let db::bob::Bob::ExecutionSetupDone { state2 } = recovered else {
@@ -300,6 +308,7 @@ async fn bob_event_loop_persists_and_commits_setup() -> Result<()> {
             fee_limits,
             bitcoin_refund_address: bob_wallet.new_address().await?,
             quoted_price: Amount::from_btc(0.01)?,
+            quoted_deposit_ratio: rust_decimal::Decimal::ZERO,
         })
         .await?;
 
@@ -383,6 +392,82 @@ async fn bob_event_loop_requests_quote() -> Result<()> {
     let event_loop_task = tokio::spawn(event_loop.run());
 
     let received = handle.request_quote().await?;
+    assert_eq!(received, expected_quote);
+
+    event_loop_task.abort();
+    alice_task.abort();
+    Ok(())
+}
+
+/// Mainnet swap 3e9771a2 (2026-12-04): the quote after the deposit was asked while the event loop's
+/// own dial to the seller was still opening. Request-response then dialed too, libp2p refused that
+/// second dial, and the request failed at once ("Failed to dial the requested peer"). The seller's
+/// swarm is not polled here until the quote has been asked, so the dial stays open meanwhile.
+#[tokio::test]
+async fn a_quote_asked_while_the_seller_dial_is_open_waits_for_the_connection() -> Result<()> {
+    use crate::protocol_v5::event_loop::{BobEventLoop, TakerBehaviour};
+    use crate::protocol_v5::p2p;
+    use futures::StreamExt;
+    use libp2p::request_response::{Event, Message};
+    use libp2p::swarm::SwarmEvent;
+    use p2p::protocols::quote::{BidQuote, RefundPolicyWire};
+    use p2p::protocols::swap_setup::bob;
+    use p2p::test::{new_swarm, SwarmExt};
+
+    let config = env::env::Regtest::get_config();
+    let mut alice_swarm = new_swarm(|_| p2p::protocols::quote::alice(None));
+    let bob_wallet: std::sync::Arc<dyn bitcoin_wallet::BitcoinWallet> =
+        std::sync::Arc::new(TestWalletBuilder::new(100_000).build().await);
+    let bob_swarm = new_swarm(|_| TakerBehaviour {
+        quote: p2p::protocols::quote::bob(),
+        swap_setup: bob::Behaviour::new(config, bob_wallet.clone()),
+        transfer_proof: p2p::protocols::transfer_proof::bob(),
+        encrypted_signature: p2p::protocols::encrypted_signature::bob(),
+    });
+
+    let alice_peer_id = *alice_swarm.local_peer_id();
+    let alice_address = alice_swarm.listen_on_random_memory_address().await;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("protocol-v5-held-quote.db");
+    File::create(&path)?;
+    let database = std::sync::Arc::new(SqliteDatabase::open(&path).await?);
+    let (event_loop, handle) = BobEventLoop::new(bob_swarm, alice_peer_id, database, alice_address);
+    let event_loop_task = tokio::spawn(event_loop.run());
+    // The first redial tick fires at once and opens the dial, which cannot finish yet.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let quote_request = handle.request_quote();
+    tokio::pin!(quote_request);
+    let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut quote_request).await;
+    assert!(
+        early.is_err(),
+        "the quote must wait for the connection, not fail at once: {:?}",
+        early.map(|result| result.map_err(|error| format!("{error:#}")))
+    );
+
+    let quote = BidQuote {
+        price: Amount::from_btc(0.01)?,
+        min_quantity: Amount::from_sat(1_000),
+        max_quantity: Amount::from_sat(1_000_000),
+        refund_policy: RefundPolicyWire::FullRefund,
+        reserve_proof: None,
+    };
+    let expected_quote = quote.clone();
+    let alice_task = tokio::spawn(async move {
+        loop {
+            let SwarmEvent::Behaviour(Event::Message {
+                message: Message::Request { request: (), channel, .. },
+                ..
+            }) = alice_swarm.select_next_some().await
+            else {
+                continue;
+            };
+            let _ = alice_swarm.behaviour_mut().send_response(channel, quote.clone());
+        }
+    });
+
+    let received = tokio::time::timeout(std::time::Duration::from_secs(20), quote_request).await??;
     assert_eq!(received, expected_quote);
 
     event_loop_task.abort();
@@ -532,6 +617,7 @@ async fn bob_and_maker_event_loops_complete_setup() -> Result<()> {
             fee_limits,
             bitcoin_refund_address: bob_wallet.new_address().await?,
             quoted_price: Amount::from_btc(0.01)?,
+            quoted_deposit_ratio: rust_decimal::Decimal::ZERO,
         })
         .await?;
     bob_handle.commit().await?;
@@ -659,7 +745,10 @@ async fn maker_buffers_transfer_proof_until_the_taker_reconnects() -> Result<()>
     };
 
     let verifier = LockInputVerifier::spawn(std::sync::Arc::new(NoopPrevouts));
-    let mut alice_swarm = new_swarm(|identity| {
+    // The maker keeps its identity across the restart, as a real ASB does (its peer id is in the
+    // address the taker dials, and the taker dials that peer id, not whoever answers the address).
+    let alice_identity = libp2p::identity::Keypair::generate_ed25519();
+    let mut alice_swarm = new_swarm_with_identity(alice_identity.clone(), |identity| {
         MakerBehaviour::new(
             Amount::from_sat(1),
             Amount::ONE_BTC,
@@ -750,6 +839,7 @@ async fn maker_buffers_transfer_proof_until_the_taker_reconnects() -> Result<()>
             fee_limits,
             bitcoin_refund_address: bob_wallet.new_address().await?,
             quoted_price: Amount::from_btc(0.01)?,
+            quoted_deposit_ratio: rust_decimal::Decimal::ZERO,
         })
         .await?;
     bob_handle.commit().await?;
@@ -760,7 +850,7 @@ async fn maker_buffers_transfer_proof_until_the_taker_reconnects() -> Result<()>
 
     // Resume the maker with no taker connected: the proof must be buffered,
     // not failed with "Failed to dial the requested peer".
-    let mut resumed_swarm = new_swarm(|identity| {
+    let mut resumed_swarm = new_swarm_with_identity(alice_identity, |identity| {
         MakerBehaviour::new(
             Amount::from_sat(1),
             Amount::ONE_BTC,
@@ -926,6 +1016,10 @@ mod cancel_path_early_refund {
     /// Answers chain queries from a script and records every broadcast attempt.
     pub(super) struct ScriptedChain {
         statuses: Mutex<HashMap<::bitcoin::Txid, ScriptStatus>>,
+        /// Answers for one (transaction, script) pair, checked before `statuses`.
+        by_script: Mutex<HashMap<(::bitcoin::Txid, ::bitcoin::ScriptBuf), ScriptStatus>>,
+        /// Every chain query fails, as with an unreachable server.
+        unreachable: bool,
         pub(super) broadcasts: Arc<Mutex<Vec<String>>>,
         accept_broadcasts: bool,
     }
@@ -934,9 +1028,23 @@ mod cancel_path_early_refund {
         pub(super) fn new(scripted: &[(::bitcoin::Txid, ScriptStatus)]) -> Self {
             Self {
                 statuses: Mutex::new(scripted.iter().cloned().collect()),
+                by_script: Mutex::new(HashMap::new()),
+                unreachable: false,
                 broadcasts: Arc::new(Mutex::new(Vec::new())),
                 accept_broadcasts: false,
             }
+        }
+
+        /// Every chain query fails.
+        pub(super) fn unreachable(mut self) -> Self {
+            self.unreachable = true;
+            self
+        }
+
+        /// `txid` shows with `status` in the history of `script` only.
+        pub(super) fn seen_in(self, txid: ::bitcoin::Txid, script: ::bitcoin::ScriptBuf, status: ScriptStatus) -> Self {
+            self.by_script.lock().unwrap().insert((txid, script), status);
+            self
         }
 
         /// Broadcasts succeed; the transaction then shows as in the mempool.
@@ -970,6 +1078,12 @@ mod cancel_path_early_refund {
         async fn health_check(&self) -> Result<()> { unimplemented!() }
         async fn subscribe_to(&self, _: Box<dyn Watchable>) -> Subscription { unimplemented!() }
         async fn status_of_script(&self, tx: &dyn Watchable) -> Result<ScriptStatus> {
+            if self.unreachable {
+                anyhow::bail!("scripted chain: no server answered");
+            }
+            if let Some(status) = self.by_script.lock().unwrap().get(&(tx.id(), tx.script())) {
+                return Ok(*status);
+            }
             Ok(*self.statuses.lock().unwrap().get(&tx.id()).unwrap_or(&ScriptStatus::Unseen))
         }
         async fn get_raw_transaction(&self, _: ::bitcoin::Txid) -> Result<Option<Arc<::bitcoin::Transaction>>> { Ok(None) }
@@ -990,6 +1104,14 @@ mod cancel_path_early_refund {
     pub(super) async fn state6_with_deposit(
         deposit: Amount,
     ) -> Result<(machine::bob::State6, SqliteDatabase, Uuid, tempfile::TempDir)> {
+        let (state3, database, swap_id, dir) = state3_with_deposit(deposit).await?;
+        Ok((state3.cancel(core::monero::BlockHeight { height: 0 }), database, swap_id, dir))
+    }
+
+    /// A buyer's State3 (lock built, not published) after a completed in-memory setup.
+    pub(super) async fn state3_with_deposit(
+        deposit: Amount,
+    ) -> Result<(machine::bob::State3, SqliteDatabase, Uuid, tempfile::TempDir)> {
         let alice_wallet = TestWalletBuilder::new(Amount::ONE_BTC.to_sat()).build().await;
         let bob_wallet = TestWalletBuilder::new(Amount::ONE_BTC.to_sat()).build().await;
         let config = env::env::Regtest::get_config();
@@ -1037,13 +1159,12 @@ mod cancel_path_early_refund {
         let alice_state2 = alice_state1.receive(verified)?;
         let bob_state2 = bob_state1.receive(alice_state2.next_message()?)?;
         let (bob_state3, _) = bob_state2.lock_btc().await?;
-        let state6 = bob_state3.cancel(core::monero::BlockHeight { height: 0 });
 
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("cancel-path.db");
         File::create(&path)?;
         let database = SqliteDatabase::open(&path).await?;
-        Ok((state6, database, swap_id, dir))
+        Ok((bob_state3, database, swap_id, dir))
     }
 
     async fn run(
@@ -1349,5 +1470,302 @@ mod partial_refund_deposit {
             Some(db::bob::Bob::Done(db::bob::BobEndState::BtcMercyConfirmed(_)))
         ));
         Ok(())
+    }
+}
+
+/// A swap that stopped before or while publishing its Bitcoin lock used to republish it
+/// whenever it next ran, however late (the seller stops waiting after ~10 minutes), which tied
+/// up the BTC until cancel and cost the cancel and refund fees. Ashigaru Desktop 5102243 and
+/// Eigenwallet's `publish_deadline` handle this; these tests pin our (stricter) version.
+mod late_lock {
+    use super::cancel_path_early_refund::{state3_with_deposit, ScriptedChain};
+    use super::*;
+    use crate::protocol_v5::bob::{
+        close_late_lock, judge_late_lock, lock_publish_deadline, publish_lock_with, LateLock,
+        LateLockAction, LockTooLate, LATE_LOCK_GRACE_SECS,
+    };
+    use crate::protocol_v5::store::ProtocolV5Store;
+    use bitcoin_wallet::ScriptStatus;
+
+    const DEADLINE: i64 = 1_000_000;
+    const AFTER_GRACE: i64 = DEADLINE + LATE_LOCK_GRACE_SECS;
+
+    #[test]
+    fn the_deadline_is_half_the_sellers_wait() {
+        assert_eq!(lock_publish_deadline(100, std::time::Duration::from_secs(600)), 400);
+    }
+
+    #[test]
+    fn judging_a_waiting_lock() {
+        assert_eq!(judge_late_lock(Some(DEADLINE), DEADLINE - 1, false), LateLock::InTime);
+        assert_eq!(judge_late_lock(Some(DEADLINE), DEADLINE, false), LateLock::InTime);
+        assert_eq!(judge_late_lock(Some(DEADLINE), DEADLINE + 1, false), LateLock::NeverSent);
+        assert_eq!(judge_late_lock(Some(DEADLINE), DEADLINE + 1, true), LateLock::MaybeSent);
+        // Rows saved before deadlines existed (0.1.0) are never judged late.
+        assert_eq!(judge_late_lock(None, i64::MAX, false), LateLock::InTime);
+        assert_eq!(judge_late_lock(None, i64::MAX, true), LateLock::InTime);
+    }
+
+    struct Waiting {
+        database: SqliteDatabase,
+        swap_id: Uuid,
+        txid: ::bitcoin::Txid,
+        /// The script of the first deposit coin the lock spends.
+        deposit_script: ::bitcoin::ScriptBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    /// Stores a waiting lock for a real State3.
+    async fn waiting_lock(deadline: Option<i64>, broadcast_attempted: bool) -> Result<Waiting> {
+        let (state3, database, swap_id, dir) = state3_with_deposit(Amount::ZERO).await?;
+        let psbt = state3.tx_lock.as_psbt().clone();
+        let deposit_script = psbt.inputs[0]
+            .witness_utxo
+            .as_ref()
+            .expect("the lock PSBT carries its inputs' coins")
+            .script_pubkey
+            .clone();
+        let signed = psbt.extract_tx_unchecked_fee_rate();
+        let txid = state3.tx_lock_id();
+        assert_ne!(deposit_script, bitcoin_wallet::Watchable::script(&state3.tx_lock));
+        database
+            .store_bob(
+                swap_id,
+                &db::bob::Bob::BtcLockReadyToPublish {
+                    btc_lock_tx_signed: signed,
+                    state3,
+                    monero_wallet_restore_blockheight: core::monero::BlockHeight { height: 0 },
+                    publish_deadline: deadline,
+                    broadcast_attempted,
+                },
+            )
+            .await?;
+        Ok(Waiting { database, swap_id, txid, deposit_script, _dir: dir })
+    }
+
+    async fn is_safely_aborted(w: &Waiting) -> Result<bool> {
+        Ok(matches!(
+            w.database.load_bob(w.swap_id).await?,
+            Some(db::bob::Bob::Done(db::bob::BobEndState::SafelyAborted))
+        ))
+    }
+
+    async fn broadcast_attempted(w: &Waiting) -> Result<Option<bool>> {
+        Ok(match w.database.load_bob(w.swap_id).await? {
+            Some(db::bob::Bob::BtcLockReadyToPublish { broadcast_attempted, .. }) => {
+                Some(broadcast_attempted)
+            }
+            _ => None,
+        })
+    }
+
+    // ---- publishing ----
+
+    #[tokio::test]
+    async fn publishing_a_late_unsent_lock_closes_the_swap_without_broadcasting() -> Result<()> {
+        let w = waiting_lock(Some(DEADLINE), false).await?;
+        let chain = ScriptedChain::new(&[]).accepting();
+
+        let error = publish_lock_with(&w.database, w.swap_id, &chain, DEADLINE + 1)
+            .await
+            .expect_err("a late, unsent lock must not be published");
+
+        assert!(error.is::<LockTooLate>());
+        assert!(chain.broadcasts.lock().unwrap().is_empty(), "nothing may be broadcast");
+        assert!(is_safely_aborted(&w).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lock_in_time_is_marked_as_sent_before_the_broadcast() -> Result<()> {
+        let w = waiting_lock(Some(DEADLINE), false).await?;
+        // The broadcast fails, so the row shows what was saved before it.
+        let chain = ScriptedChain::new(&[]);
+
+        assert!(publish_lock_with(&w.database, w.swap_id, &chain, DEADLINE - 1).await.is_err());
+
+        assert_eq!(chain.broadcasts.lock().unwrap().as_slice(), ["lock"]);
+        assert_eq!(broadcast_attempted(&w).await?, Some(true));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lock_in_time_is_published() -> Result<()> {
+        let w = waiting_lock(Some(DEADLINE), false).await?;
+        let chain = ScriptedChain::new(&[]).accepting();
+
+        assert_eq!(publish_lock_with(&w.database, w.swap_id, &chain, DEADLINE - 1).await?, w.txid);
+        assert!(matches!(w.database.load_bob(w.swap_id).await?, Some(db::bob::Bob::BtcLocked { .. })));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_late_lock_that_may_have_been_sent_is_never_sent_again() -> Result<()> {
+        let w = waiting_lock(Some(DEADLINE), true).await?;
+        let chain = ScriptedChain::new(&[]).accepting(); // the servers have not seen it
+
+        assert!(publish_lock_with(&w.database, w.swap_id, &chain, DEADLINE + 1).await.is_err());
+
+        assert!(chain.broadcasts.lock().unwrap().is_empty(), "a late lock must not be sent again");
+        assert_eq!(broadcast_attempted(&w).await?, Some(true), "the swap stays open to be judged");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_late_lock_that_is_public_goes_on_to_locked() -> Result<()> {
+        let w = waiting_lock(Some(DEADLINE), true).await?;
+        let chain = ScriptedChain::new(&[(w.txid, ScriptStatus::InMempool)]).accepting();
+
+        assert_eq!(publish_lock_with(&w.database, w.swap_id, &chain, DEADLINE + 1).await?, w.txid);
+        assert!(matches!(w.database.load_bob(w.swap_id).await?, Some(db::bob::Bob::BtcLocked { .. })));
+        Ok(())
+    }
+
+    // ---- resuming ----
+
+    #[tokio::test]
+    async fn resume_closes_a_late_lock_that_was_never_sent() -> Result<()> {
+        let w = waiting_lock(Some(DEADLINE), false).await?;
+        let chain = ScriptedChain::new(&[]);
+
+        assert_eq!(close_late_lock(&w.database, w.swap_id, &chain, DEADLINE + 1).await?, LateLockAction::Closed);
+        assert!(is_safely_aborted(&w).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resume_waits_out_the_grace_period_before_judging_a_sent_lock() -> Result<()> {
+        let w = waiting_lock(Some(DEADLINE), true).await?;
+        let chain = ScriptedChain::new(&[]); // unseen everywhere
+
+        assert_eq!(
+            close_late_lock(&w.database, w.swap_id, &chain, DEADLINE + 1).await?,
+            LateLockAction::CheckAgainIn((LATE_LOCK_GRACE_SECS - 1) as u64)
+        );
+        assert_eq!(
+            close_late_lock(&w.database, w.swap_id, &chain, AFTER_GRACE - 1).await?,
+            LateLockAction::CheckAgainIn(1)
+        );
+        assert_eq!(broadcast_attempted(&w).await?, Some(true), "nothing decided yet");
+        assert!(chain.broadcasts.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resume_closes_a_sent_lock_that_no_server_has_seen_after_the_grace_period() -> Result<()> {
+        let w = waiting_lock(Some(DEADLINE), true).await?;
+        let chain = ScriptedChain::new(&[]); // unseen by the lock output and by every coin
+
+        assert_eq!(close_late_lock(&w.database, w.swap_id, &chain, AFTER_GRACE).await?, LateLockAction::Closed);
+        assert!(is_safely_aborted(&w).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resume_keeps_a_late_lock_that_the_servers_have_seen() -> Result<()> {
+        for status in [
+            ScriptStatus::InMempool,
+            ScriptStatus::Confirmed(bitcoin_wallet::primitives::Confirmed::new(0)),
+            ScriptStatus::Retrying,
+        ] {
+            for now in [DEADLINE + 1, AFTER_GRACE] {
+                let w = waiting_lock(Some(DEADLINE), true).await?;
+                let chain = ScriptedChain::new(&[(w.txid, status)]);
+
+                assert_eq!(close_late_lock(&w.database, w.swap_id, &chain, now).await?, LateLockAction::Resume, "{status:?}");
+                assert_eq!(broadcast_attempted(&w).await?, Some(true), "{status:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resume_keeps_a_late_lock_that_a_deposit_coin_shows() -> Result<()> {
+        // The lock output's history is empty (a lagging index), but the coin it spends shows it.
+        let w = waiting_lock(Some(DEADLINE), true).await?;
+        let chain = ScriptedChain::new(&[]).seen_in(w.txid, w.deposit_script.clone(), ScriptStatus::InMempool);
+
+        assert_eq!(close_late_lock(&w.database, w.swap_id, &chain, AFTER_GRACE).await?, LateLockAction::Resume);
+        assert_eq!(broadcast_attempted(&w).await?, Some(true));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resume_keeps_a_lock_in_time_and_an_old_row_without_a_deadline() -> Result<()> {
+        for (deadline, now) in [(Some(DEADLINE), DEADLINE - 1), (None, i64::MAX)] {
+            for attempted in [false, true] {
+                let w = waiting_lock(deadline, attempted).await?;
+                let chain = ScriptedChain::new(&[]);
+
+                assert_eq!(close_late_lock(&w.database, w.swap_id, &chain, now).await?, LateLockAction::Resume);
+                assert_eq!(broadcast_attempted(&w).await?, Some(attempted));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Audit M-3: the redeem signature is sent only while the cancel timelock is closed; it is read
+/// again right before sending, after the Monero finality wait.
+mod signature_timelock {
+    use super::cancel_path_early_refund::{state3_with_deposit, ScriptedChain};
+    use super::*;
+    use crate::protocol_v5::bob::{ensure_signature_still_allowed, SignatureTooLate};
+    use bitcoin_wallet::primitives::Confirmed;
+    use bitcoin_wallet::ScriptStatus;
+
+    async fn state4() -> Result<(machine::bob::State4, ::bitcoin::Txid, tempfile::TempDir)> {
+        let (state3, _database, _swap_id, dir) = state3_with_deposit(Amount::ZERO).await?;
+        let txid = state3.tx_lock_id();
+        let proof = core::monero::TransferProof::new(
+            core::monero::TxHash("signature-timelock".to_owned()),
+            core::monero::PrivateKey::from_scalar(core::monero::Scalar::ONE),
+        );
+        let state4 = state3.xmr_locked(core::monero::BlockHeight { height: 0 }, proof.into(), None);
+        Ok((state4, txid, dir))
+    }
+
+    #[tokio::test]
+    async fn the_signature_may_go_while_the_cancel_timelock_is_closed() -> Result<()> {
+        let (state4, lock, _dir) = state4().await?;
+        for status in [ScriptStatus::InMempool, ScriptStatus::Confirmed(Confirmed::new(0)), ScriptStatus::Confirmed(Confirmed::new(5))] {
+            let chain = ScriptedChain::new(&[(lock, status)]);
+            ensure_signature_still_allowed(&state4, &chain).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_signature_is_held_back_once_the_cancel_timelock_has_expired() -> Result<()> {
+        let (state4, lock, _dir) = state4().await?;
+        let chain = ScriptedChain::new(&[(lock, ScriptStatus::Confirmed(Confirmed::new(100_000)))]);
+
+        let error = ensure_signature_still_allowed(&state4, &chain)
+            .await
+            .expect_err("a signature after the cancel timelock must not be sent");
+        assert!(error.is::<SignatureTooLate>(), "{error:#}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_signature_is_held_back_when_the_timelock_cannot_be_read() -> Result<()> {
+        let (state4, _lock, _dir) = state4().await?;
+        let chain = ScriptedChain::new(&[]).unreachable();
+
+        let error = ensure_signature_still_allowed(&state4, &chain)
+            .await
+            .expect_err("without a timelock reading the signature must not be sent");
+        assert!(!error.is::<SignatureTooLate>(), "an unreadable timelock is a retryable error, not 'too late'");
+        Ok(())
+    }
+
+    /// Source check: the one function that sends the signature checks the timelock first.
+    #[test]
+    fn sending_checks_the_timelock_first() {
+        let bob = include_str!("bob.rs");
+        let send = &bob[bob.find("pub async fn send_redeem_encrypted_signature").unwrap()..];
+        let check = send.find("ensure_signature_still_allowed(").expect("send checks the timelock");
+        let sent = send.find(".send_encrypted_signature(").expect("send sends");
+        assert!(check < sent, "the timelock must be checked before the signature is sent");
     }
 }

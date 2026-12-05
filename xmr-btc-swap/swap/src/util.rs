@@ -53,7 +53,7 @@ pub async fn determine_btc_to_swap<FB, TB, FMG, TMG, FS, TS, FFE, TFE>(
         FFE: Fn(bitcoin::Amount) -> TFE,
         TFE: Future<Output=Result<bitcoin::Amount>>,
 {
-    print_swap_log_ln(&env, format!("Requesting quote"));
+    print_swap_log_ln(&env, format!("Asking the seller for a quote..."));
     let bid_quote = bid_quote.await?;
     let maximum_amount = bid_quote.max_quantity;
 
@@ -61,7 +61,7 @@ pub async fn determine_btc_to_swap<FB, TB, FMG, TMG, FS, TS, FFE, TFE>(
         bail!(ZeroQuoteReceived)
     }
 
-    print_swap_log_ln(&env, format!("Received quote: {}, {}, {}", bid_quote.price, bid_quote.min_quantity, bid_quote.max_quantity));
+    print_swap_log_ln(&env, format!("Seller's quote: {} per XMR, swaps of {} to {}", bid_quote.price, bid_quote.min_quantity, bid_quote.max_quantity));
 
     let mut max_giveable = max_giveable_fn().await?;
 

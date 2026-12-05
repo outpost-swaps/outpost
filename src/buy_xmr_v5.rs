@@ -438,7 +438,9 @@ pub async extern "system" fn Java_swap_client_ClientSwap_buyXmrV5(
     let _event_loop_task = tokio::spawn(event_loop.run());
 
     tracing::info!(swap_id = %swap_id, seller = %seller_peer_id, "V5_BOB_REQUESTING_QUOTE");
-    let quote = match handle.request_quote().await {
+    // A quote that gets no answer is asked again here, over a new connection, before the whole
+    // swap start is given up and restarted (which redoes the wallet sync and waits first).
+    let quote = match request_quote_with_retries(&env, &handle, &swap_id).await {
         Ok(value) => value,
         Err(error) => {
             report_quote_stage_failure(&env, &swap_id, error);
@@ -478,12 +480,9 @@ pub async extern "system" fn Java_swap_client_ClientSwap_buyXmrV5(
     // amount by 308 sats, then passed the full headroom to the wallet as the
     // actual fee, burning the leftover when it was below dust.
     let deposit_sync_state = DepositSyncState::new();
-    // On an accepted retry the seller's rate is known: reserve the lock fee it forces on us, or a
-    // whole-balance swap comes up short when setup raises the lock fee to it (S-01, 2026-11-11).
-    let min_lock_fee = accepted_seller_fee_rate
-        .and_then(|rate| swap::bitcoin::wallet::v5_lock_fee_for_seller_rate(rate).ok())
-        .unwrap_or(swap::bitcoin::Amount::ZERO);
-    let max_givable = || bitcoin_wallet.max_giveable_v5_with_lock_fee_at_least(min_lock_fee);
+    // The lock pays our own fee (Dojo next-block 99%, at least 500 sats) whatever the seller's rate,
+    // so what is reserved is exactly what setup pays (no seller-derived lock fee since 2026-11-30).
+    let max_givable = || bitcoin_wallet.max_giveable_v5();
     let estimate_fee = |amount| {
         bitcoin_wallet.estimate_fee_vsize(
             swap::protocol_v5::core::bitcoin::TxLock::weight().to_vbytes_ceil() as usize,
@@ -519,7 +518,7 @@ pub async extern "system" fn Java_swap_client_ClientSwap_buyXmrV5(
     // whose price moved while the user deposited is not refused, and a seller that quotes
     // one price and offers less in setup still is. Upstream keeps its quotes fresh with a
     // cached quote feed; this is the one-shot equivalent.
-    let fresh_quote = match handle.request_quote().await {
+    let fresh_quote = match request_quote_with_retries(&env, &handle, &swap_id).await {
         Ok(value) => value,
         Err(error) => {
             report_quote_stage_failure(&env, &swap_id, error);
@@ -602,6 +601,7 @@ pub async extern "system" fn Java_swap_client_ClientSwap_buyXmrV5(
                 bitcoin_refund_address,
                 // checked against the maker's XMR amount in setup (audit C-1)
                 quoted_price: fresh_quote.price,
+                quoted_deposit_ratio: fresh_quote.refund_policy.anti_spam_deposit_ratio(),
             },
         )
         .await
@@ -617,6 +617,42 @@ pub async extern "system" fn Java_swap_client_ClientSwap_buyXmrV5(
             return;
         }
     };
+
+    // The seller's final offer is known and nothing is committed yet: the user confirms the
+    // amounts before the swap commits to locking Bitcoin (0.1.1 #3; Eigenwallet and Ashigaru
+    // Desktop ask here too). Anything but a yes ends the swap with nothing spent.
+    let lock_details = crate::lock_approval::LockDetails::from_setup(&seller.to_string(), &state2, tx_lock_fee.to_sat(), TxLock::vsize() as u64, quote.price.to_sat());
+    match crate::lock_approval::request(&env, &swap_id, &lock_details).await {
+        crate::lock_approval::Approval::Approved => {
+            // The agreed amounts, for History: a finished v5 swap's stored state no longer holds them.
+            tracing::info!(
+                swap_id = %swap_id,
+                btc_sats = state2.tx_lock.lock_amount().to_sat(),
+                xmr_pico = state2.xmr.as_pico(),
+                "V5_BOB_AMOUNTS_AGREED"
+            );
+        }
+        crate::lock_approval::Approval::Declined => {
+            crate::util::report_setup_error(
+                &env,
+                &swap_id,
+                "You declined the swap. Nothing was locked; your deposit stays in your swap wallet.".to_string(),
+            );
+            return;
+        }
+        crate::lock_approval::Approval::TimedOut => {
+            crate::util::report_setup_error(
+                &env,
+                &swap_id,
+                format!(
+                    "The swap was not confirmed within {} seconds, so it was cancelled. Nothing was locked; your deposit stays in your swap wallet.",
+                    crate::lock_approval::APPROVAL_TIMEOUT_SECS
+                ),
+            );
+            return;
+        }
+        crate::lock_approval::Approval::Stopped => return,
+    }
 
     let commit_started = std::time::Instant::now();
     let commit_result = handle.commit().await;
@@ -699,6 +735,7 @@ pub async extern "system" fn Java_swap_client_ClientSwap_buyXmrV5(
             height: restore_height.height as u64,
         },
         &**bitcoin_wallet,
+        env_config.bitcoin_lock_mempool_timeout,
     )
     .await
     {
@@ -715,6 +752,16 @@ pub async extern "system" fn Java_swap_client_ClientSwap_buyXmrV5(
 
     let lock_txid = match bob::publish_lock(&*database, swap_uuid, &bitcoin_wallet).await {
         Ok(value) => value,
+        Err(error) if error.is::<bob::LockTooLate>() => {
+            // Nothing was sent: the swap is recorded as safely aborted and the deposit
+            // stays in the swap wallet for the next swap.
+            util::call_basic_listener_method(
+                &env,
+                swap_id.clone(),
+                util::ON_SWAP_SAFELY_ABORTED_METHOD,
+            );
+            return;
+        }
         Err(error) => {
             crate::util::report_post_lock_error(
                 &env,
@@ -756,6 +803,7 @@ pub async extern "system" fn Java_swap_client_ClientSwap_buyXmrV5(
                 format!("Alice's Bitcoin early refund was seen for swap {swap_id}; waiting for confirmation."),
             );
         },
+        &|line: String| util::print_swap_log_ln(&env, line),
         &**bitcoin_wallet,
         env_config.bitcoin_finality_confirmations,
         swap::protocol_v5::core::monero::BlockHeight {
@@ -997,6 +1045,49 @@ fn btc_string(sats: u64) -> String {
     format!("{}.{:08}", sats / 100_000_000, sats % 100_000_000)
 }
 
+/// Asks the seller for a quote, again over a new connection while `retry_quote` allows. Used for the
+/// first quote and for the fresh one after the deposit: before 2026-12-04 the fresh quote had no
+/// retry, so one failed request restarted the whole swap start (mainnet swap 3e9771a2: a new swap id,
+/// wallet sync and Monero node checks, about 90 s).
+async fn request_quote_with_retries(
+    env: &JNIEnv<'_>,
+    handle: &swap::protocol_v5::event_loop::BobEventLoopHandle,
+    swap_id: &str,
+) -> anyhow::Result<swap::protocol_v5::p2p::protocols::quote::BidQuote> {
+    let mut attempt = 1;
+    loop {
+        match handle.request_quote().await {
+            Ok(value) => return Ok(value),
+            Err(error) if retry_quote(attempt, util::get_running_swap(env), &error) => {
+                tracing::warn!(swap_id = %swap_id, attempt, "V5_BOB_QUOTE_RETRY: {error:#}");
+                util::print_swap_log_ln(env, quote_retry_message(attempt + 1));
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// How many times the buyer asks for a quote before the swap start fails.
+pub(crate) const QUOTE_ATTEMPTS: u32 = 3;
+
+/// Whether to ask for the quote again after `error` on attempt `attempt`: while the swap is still
+/// running, for a request that got no answer or lost its connection. Not for a seller that does not
+/// speak the quote protocol, and not after the user disconnected.
+pub(crate) fn retry_quote(attempt: u32, swap_running: bool, error: &anyhow::Error) -> bool {
+    let message = format!("{error:#}");
+    attempt < QUOTE_ATTEMPTS
+        && swap_running
+        && message.contains("quote request failed")
+        && !message.contains("supports none of the requested protocols")
+}
+
+pub(crate) fn quote_retry_message(next_attempt: u32) -> String {
+    format!(
+        "No answer from the seller over Tor; asking again over a new connection ({next_attempt} of {QUOTE_ATTEMPTS})."
+    )
+}
+
 fn report_quote_stage_failure(env: &JNIEnv<'_>, swap_id: &str, error: anyhow::Error) {
     match classify_quote_stage_failure(!util::get_running_swap(env), &error) {
         QuoteStageFailure::UserDisconnected => util::on_swap_error(
@@ -1017,6 +1108,47 @@ fn report_quote_stage_failure(env: &JNIEnv<'_>, swap_id: &str, error: anyhow::Er
 #[cfg(test)]
 mod quote_stage_tests {
     use super::*;
+
+    #[test]
+    fn a_quote_that_got_no_answer_is_asked_again_up_to_three_times() {
+        let timeout = anyhow::anyhow!("quote request failed: Timeout while waiting for a response");
+        assert!(retry_quote(1, true, &timeout));
+        assert!(retry_quote(2, true, &timeout));
+        assert!(!retry_quote(3, true, &timeout), "three attempts in all");
+        let closed = anyhow::anyhow!("quote request failed: Connection was closed before a response was received");
+        assert!(retry_quote(1, true, &closed));
+        let dial = anyhow::anyhow!("quote request failed: Failed to dial the requested peer");
+        assert!(retry_quote(1, true, &dial));
+    }
+
+    #[test]
+    fn a_disconnect_or_a_seller_without_the_protocol_is_not_retried() {
+        let timeout = anyhow::anyhow!("quote request failed: Timeout while waiting for a response");
+        assert!(!retry_quote(1, false, &timeout), "the user disconnected");
+        let unsupported = anyhow::anyhow!("quote request failed: The remote supports none of the requested protocols");
+        assert!(!retry_quote(1, true, &unsupported));
+        let stopped = anyhow::anyhow!("protocol-5 event loop is not running");
+        assert!(!retry_quote(1, true, &stopped));
+    }
+
+    #[test]
+    fn the_retry_line_counts_the_attempts() {
+        assert_eq!(
+            quote_retry_message(2),
+            "No answer from the seller over Tor; asking again over a new connection (2 of 3)."
+        );
+    }
+
+    #[test]
+    fn the_first_quote_is_retried_before_the_swap_start_fails() {
+        let source = include_str!("buy_xmr_v5.rs");
+        let body = &source[source.find("\"V5_BOB_REQUESTING_QUOTE\"").unwrap()..];
+        let ask = body.find("let quote = match request_quote_with_retries(").expect("first quote");
+        let report = body.find("report_quote_stage_failure(&env, &swap_id, error)").unwrap();
+        assert!(ask < report, "the quote is asked with retries before giving up");
+        let helper = &source[source.find("async fn request_quote_with_retries(").unwrap()..];
+        assert!(helper.contains("retry_quote(attempt, util::get_running_swap(env), &error)"), "the helper retries");
+    }
 
     #[test]
     fn a_stopped_swap_is_a_disconnect_whatever_the_error_says() {
@@ -1075,10 +1207,19 @@ mod fresh_quote_tests {
     fn the_quote_is_asked_for_again_after_the_deposit_wait() {
         let body = body();
         let deposit_wait = body.find("util::determine_btc_to_swap(").unwrap();
-        let refresh = body.find("let fresh_quote = match handle.request_quote().await").unwrap();
+        let refresh = body.find("let fresh_quote = match request_quote_with_retries(&env, &handle, &swap_id).await").unwrap();
         let setup = body.find(".start_swap(").unwrap();
         assert!(deposit_wait < refresh, "the refresh must come after the deposit wait");
         assert!(refresh < setup, "the refresh must come before setup");
+    }
+
+    #[test]
+    fn both_quotes_are_asked_with_retries() {
+        let body = body();
+        let direct = concat!("handle.", "request_quote()");
+        assert_eq!(body.matches(direct).count(), 1, "only request_quote_with_retries asks directly");
+        assert!(body.contains("let quote = match request_quote_with_retries(&env, &handle, &swap_id).await"));
+        assert!(body.contains("let fresh_quote = match request_quote_with_retries(&env, &handle, &swap_id).await"));
     }
 
     #[test]
@@ -1135,7 +1276,7 @@ mod fresh_price_tests {
     fn the_fresh_price_is_checked_before_setup_and_stops_the_swap() {
         let source = include_str!("buy_xmr_v5.rs");
         let body = &source[source.find("fn Java_swap_client_ClientSwap_buyXmrV5").unwrap()..];
-        let refresh = body.find("let fresh_quote = match handle.request_quote().await").unwrap();
+        let refresh = body.find("let fresh_quote = match request_quote_with_retries(&env, &handle, &swap_id).await").unwrap();
         let check = body.find("check_fresh_price(quote.price.to_sat(), fresh_quote.price.to_sat())").unwrap();
         let setup = body.find(".start_swap(").unwrap();
         assert!(refresh < check && check < setup, "the check must sit between the refresh and setup");

@@ -364,6 +364,9 @@ pub struct NewSwap {
     /// The price of one XMR (in BTC) from the quote the buyer acted on. The maker's XMR amount
     /// in setup is checked against it (see [`check_offered_xmr`]).
     pub quoted_price: bitcoin::Amount,
+    /// The anti-spam deposit ratio of the refund policy in that quote (zero for a full refund).
+    /// The maker's deposit in setup must be exactly what it implies (see [`check_offered_deposit`]).
+    pub quoted_deposit_ratio: rust_decimal::Decimal,
 }
 
 /// How far below the quoted price the maker's XMR may be, in basis points. The maker reads its
@@ -392,6 +395,33 @@ pub fn check_offered_xmr(
         return Err(format!(
             "the seller offers {offered_pico} piconero for {} sat, but its quote implies {expected}",
             btc.to_sat()
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a setup whose anti-spam deposit is not the one the quoted refund policy implies for `btc`.
+///
+/// The general cap (at most 20% of the swap, `MAX_ANTI_SPAM_DEPOSIT_RATIO`) let a maker that quoted
+/// a full refund still keep up to a fifth of the Bitcoin on a cancelled swap. Same check as
+/// Eigenwallet 5.0.5 (584f4f35); the maker computes its deposit with the same
+/// `anti_spam_deposit`, so the two match exactly.
+pub fn check_offered_deposit(
+    btc: bitcoin::Amount,
+    quoted_ratio: rust_decimal::Decimal,
+    offered: bitcoin::Amount,
+) -> std::result::Result<(), String> {
+    let expected = swap_machine::common::anti_spam_deposit(quoted_ratio, btc).map_err(|error| {
+        format!(
+            "its quoted refund policy (deposit ratio {quoted_ratio}) gives no valid deposit for {} sat: {error:#}",
+            btc.to_sat()
+        )
+    })?;
+    if offered != expected {
+        return Err(format!(
+            "the seller asks for a deposit of {} sat, but its quoted refund policy implies {} sat",
+            offered.to_sat(),
+            expected.to_sat()
         ));
     }
     Ok(())
@@ -783,6 +813,10 @@ where
         Err(setup_err) => return Err(setup_err.into()),
     };
 
+    // Nothing is signed yet: the deposit must be the one the seller quoted.
+    check_offered_deposit(new_swap_request.btc, new_swap_request.quoted_deposit_ratio, message1.amnesty_amount)
+        .map_err(|reason| SetupError::Rejected(format!("seller's offer refused: {reason}")))?;
+
     let state1 = match state0.receive(bitcoin_wallet.as_ref(), message1).await {
         Ok(state) => state,
         Err(error) => {
@@ -1168,5 +1202,43 @@ mod offered_xmr_tests {
         let error = check_offered_xmr(btc(), price(), Xmr::from_pico(1)).unwrap_err();
         assert!(error.contains("1 piconero"), "{error}");
         assert!(error.contains(&TWO_XMR.to_string()), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod offered_deposit_tests {
+    use super::check_offered_deposit;
+    use rust_decimal::Decimal;
+    use swap_core::bitcoin::Amount;
+
+    fn btc() -> Amount {
+        Amount::from_sat(1_000_000)
+    }
+
+    #[test]
+    fn a_full_refund_quote_accepts_no_deposit() {
+        assert!(check_offered_deposit(btc(), Decimal::ZERO, Amount::ZERO).is_ok());
+    }
+
+    #[test]
+    fn a_full_refund_quote_refuses_any_deposit() {
+        // The 20% cap allowed this before: a "100% refund" seller keeping 200,000 sat of 1,000,000.
+        assert!(check_offered_deposit(btc(), Decimal::ZERO, Amount::from_sat(200_000)).is_err());
+        assert!(check_offered_deposit(btc(), Decimal::ZERO, Amount::from_sat(1)).is_err());
+    }
+
+    #[test]
+    fn a_partial_refund_quote_needs_exactly_its_deposit() {
+        let two_percent = Decimal::new(2, 2);
+        assert!(check_offered_deposit(btc(), two_percent, Amount::from_sat(20_000)).is_ok());
+        assert!(check_offered_deposit(btc(), two_percent, Amount::from_sat(20_001)).is_err());
+        assert!(check_offered_deposit(btc(), two_percent, Amount::from_sat(19_999)).is_err());
+        assert!(check_offered_deposit(btc(), two_percent, Amount::ZERO).is_err());
+    }
+
+    #[test]
+    fn the_reason_names_both_deposits() {
+        let reason = check_offered_deposit(btc(), Decimal::ZERO, Amount::from_sat(200_000)).unwrap_err();
+        assert!(reason.contains("200000") && reason.contains("implies 0"), "{reason}");
     }
 }

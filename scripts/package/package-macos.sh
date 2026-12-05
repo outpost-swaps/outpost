@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 APP_NAME="Outpost"
-APP_VERSION="${APP_VERSION:-0.1.0}"
+APP_VERSION="${APP_VERSION:-0.1.1}"
 DIST_DIR="${DIST_DIR:-dist}"
 
 if ! [[ "$APP_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
@@ -30,8 +30,13 @@ mkdir -p "$DIST_DIR"
 # (the cleanup at the top clears any leftovers): a package with the default icon beats no package.
 ICON_ARGS=(--icon scripts/package/icons/Outpost.icns)
 if [ -n "${NO_ICON:-}" ]; then ICON_ARGS=(); fi
+# The Java runtime: jpackage's default module set (what 0.1.0 shipped) plus jdk.charsets, which the
+# QR code library needs (without it every QR code failed, and the Liquidity page stopped half set up).
+# Naming modules replaces jpackage's default set, so the list is complete: scripts/package/runtime-modules.txt.
+RUNTIME_MODULES="$(cat scripts/package/runtime-modules.txt)"
 if ! jpackage \
   --type app-image \
+  --add-modules "$RUNTIME_MODULES" \
   --input app/build/install/app/lib \
   --main-jar app.jar \
   --main-class swap.gui.Main \

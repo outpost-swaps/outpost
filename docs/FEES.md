@@ -14,13 +14,13 @@ Alice advertises one rate in Message1
   -> base fee = rate x measured max vsize
   -> redeem = base x redeem_multiplier (Outpost ASB advertises 2.0x; protocol default 2.5x)
   -> cancel/refund/early refund/punish/partial refund/reclaim/withhold/mercy = base
-  -> lock is priced from the 485-WU policy weight and the local/Alice integer-ceiled 1.25x rate
+  -> lock = Dojo next-block 99% rate (whole sat/vB) x the 485-WU lock weight, at least 500 sats
   -> fee is frozen at setup; no same-transaction fee bump and no CPFP
      (v5 redeem may replace an unconfirmed cancel; see below)
 ```
 
 - Alice's rate is the ASB wallet's configured Dojo estimate, including the relay minimum, converted to sat/kvB and raised to at least **1 sat/vB**.
-- Bob validates Alice's rate against his own local limits: at least half and at most 3x his local estimate. This protects the buyer from a seller inflating the presigned fees. When a seller asks more than 3x (a cautious estimator on a quiet chain can, for example 6.1 sat/vB while 1-2 sat/vB confirms in the next block), the swap stops before anything is locked and the app shows the seller's rate, the network rate and what it would cost on a failed swap, including the worst case (the longest refund path, four transactions, in sats and as a share of the swap). The user may **accept that rate for one retry with that seller**: the upper limit is raised to the asked rate + 10% for that one swap only and is not saved. A successful swap costs the buyer nothing extra at the higher rate (the redeem fee is paid out of the seller's Bitcoin); only the cancel/refund path does. A rate below half our estimate is never accepted. (`src/seller_fee.rs`, `SellerFeeAllowance`; matrix S-01.)
+- Bob validates Alice's rate against his own local limits: at least one quarter and at most 3x his local estimate (one quarter since Eigenwallet 5.0.6; two fee estimators often disagree). This protects the buyer from a seller inflating the presigned fees. When a seller asks more than 3x (a cautious estimator on a quiet chain can, for example 6.1 sat/vB while 1-2 sat/vB confirms in the next block), the swap stops before anything is locked and the app shows the seller's rate, the network rate and what it would cost on a failed swap, including the worst case (the longest refund path, four transactions, in sats and as a share of the swap). The user may **accept that rate for one retry with that seller**: the upper limit is raised to the asked rate + 10% for that one swap only and is not saved. A successful swap costs the buyer nothing extra at the higher rate (the redeem fee is paid out of the seller's Bitcoin); only the cancel/refund path does. A rate below one quarter of our estimate is never accepted. (`src/seller_fee.rs`, `SellerFeeAllowance`; matrix S-01.)
 - The whole spending-path budget is `min(100,000 sats, btc_amount / 3)`.
 - Alice accepts a lock fee at least half of the rate she advertised, scaled by the lock's actual measured weight. The internal wallet's flat 1,000-sat absolute minimum is not used.
 
@@ -30,7 +30,7 @@ Alice advertises one rate in Message1
 - Cancel, full refund, early refund, punish, partial refund, reclaim, withhold, and mercy must equal `base` on both sides. The multipliers are compiled into each client, not sent on the wire; `Message3`/`Message4` signatures cover the exact transaction bytes, so any local multiplier rejects the swap before BTC is locked.
 - Redeem is compatible because the advertised multiplier (2.0× for Outpost) is sent in `Message1`.
 - The lock is buyer-local: only the seller's floor check is protocol-visible.
-- The lock's integer rounding is upstream v5 behavior, not an Outpost-local multiplier: the vendored Bob machine derives Alice's floor as `ceil(ceil(advertised sat/vB) × 1.25)` in `protocol-v5/swap-machine/src/bob/mod.rs`; Outpost's `estimate_v5_lock_policy_fee` mirrors it so the input reservation matches.
+- The lock pays the buyer's own fee, as in upstream 5.0.2 (`swap-machine/src/bob/mod.rs` uses it unchanged); `max_giveable_v5` reserves exactly that fee (`estimate_v5_lock_policy_fee`), so the reservation and the lock match.
 - The 2026-11-05 local changes — testnet `bitcoin_lock_confirmed_timeout` 12 h (`swap/src/env.rs`) and Bob's early-refund detection (`swap/src/protocol_v5/bob.rs`) — do not change any wire message, timelock, or presigned fee derivation. The vendored `swap-core`/`swap-machine` fee code is unchanged.
 - Pairing matrix: Outpost↔Outpost, Outpost↔Eigenwallet, and Eigenwallet↔Outpost all match with raw `base` (the cross-client pairs are not yet heavily tested). Old Outpost builds that still contain the §341 buffers must not be paired with current or Eigenwallet builds.
 
@@ -96,15 +96,15 @@ The Outpost ASB currently hardcodes the protocol-minimum 2.0×; upstream Eigenwa
 
 ### Worked examples
 
-Current policy, 100,000-sat deposit. `base = ceil(advertised rate × 181 vB / 1000)`; lock rate is `ceil(ceil(advertised rate) × 1.25)` whole sat/vB × 485 WU.
+Current policy, 100,000-sat deposit, with our Dojo's 99% next-block rate equal to the seller's advertised rate. `base = ceil(advertised rate × 181 vB / 1000)`; lock rate is that rate in whole sat/vB × 485 WU, at least 500 sats.
 
 #### At 1 sat/vB (testnet relay floor)
 
-`base = 181 sats`; lock rate = `ceil(1 × 1.25) = 2 sat/vB`.
+`base = 181 sats`; lock rate = 1 sat/vB.
 
 | Transaction | Calculation | Fee |
 |---|---|---:|
-| Lock | 2 sat/vB × 485 WU = 243, raised to the 500-sat minimum | 500 sats |
+| Lock | 1 sat/vB × 485 WU = 122, raised to the 500-sat minimum | 500 sats |
 | Redeem | 2.0 × 181 | 362 sats |
 | Cancel | base | 181 sats |
 | Full refund / early refund | base | 181 sats |
@@ -113,11 +113,11 @@ Current policy, 100,000-sat deposit. `base = ceil(advertised rate × 181 vB / 10
 
 #### At 10 sat/vB
 
-`base = 1,810 sats`; lock rate = `ceil(10 × 1.25) = 13 sat/vB`.
+`base = 1,810 sats`; lock rate = 10 sat/vB.
 
 | Transaction | Calculation | Fee |
 |---|---|---:|
-| Lock | 13 sat/vB × 485 WU | 1,577 sats |
+| Lock | 10 sat/vB × 485 WU | 1,213 sats |
 | Redeem | 2.0 × 1,810 | 3,620 sats |
 | Cancel | base | 1,810 sats |
 | Full refund / early refund | base | 1,810 sats |
@@ -129,41 +129,35 @@ Current policy, 100,000-sat deposit. `base = ceil(advertised rate × 181 vB / 10
 The lock is the one transaction Bob funds from his wallet, so it is priced separately:
 
 ```text
-local_rate      = ceil(max(fee_rate_at(target 2), fee_rate_at(target 1)) in sat/vB)
-bob_lock_rate   = ceil(local_rate x 1.25)
-alice_lock_rate = ceil(ceil(Alice-advertised rate in sat/vB) x 1.25)
-lock_rate       = max(bob_lock_rate, alice_lock_rate)   # whole sat/vB
-lock_fee        = max(lock_rate x 485-WU v5 lock weight, 500 sats)
+lock_rate = ceil(Dojo next-block estimate at 99% confidence, in sat/vB)   # whole sat/vB
+lock_fee  = max(lock_rate x 485-WU v5 lock weight, 500 sats)
 ```
+
+No multiplier and no second estimate. The lock is fresh: it only has to confirm, and the swap's
+timelocks count from its confirmation, so a lock that misses the next block only waits longer. The
+seller's advertised rate does not change the lock fee; a seller accepts a lock paying at least half
+its own estimate, and refuses one that pays less before anything is locked. Until 2026-11-30 the
+lock used the higher of the 99% and 99.9% estimates, times 1.25, and at least the seller's rate
+times 1.25 (mainnet swap 9eb1d760 paid 5 sat/vB while the 99% estimate was 4). The engine logs
+`V5_BOB_LOCK_FEE_RATE` (our rate and fee) and `V5_BOB_LOCK_FEE_VS_SELLER_RATE` (the seller's rate)
+for every swap.
 
 **The 500-sat minimum (cross-client).** An Eigenwallet 5.0.2 maker accepts a lock only if it pays at least half of its own estimate, and that estimate comes from its wallet's `estimate_fee`, which never goes below a flat 1,000 sats. So on a quiet chain an Eigenwallet maker rejects any lock below 500 sats (seen live on testnet: `Transaction fee is too low compared to our estimate (364 sats vs 1000 sats)`). The buyer therefore pays `max(Dojo-based lock fee, 500 sats)`. This only matters below about 4 sat/vB (121 vB × 4 ≈ 500); above that the Dojo-based fee is higher and is used as is. The Outpost maker has no flat floor and accepts smaller locks (see below), so Outpost-to-Outpost swaps lose nothing; the minimum only makes an Outpost buyer acceptable to every maker. `V5_LOCK_FEE_MIN_FOR_ANY_MAKER` in `xmr-btc-swap/swap/src/bitcoin/wallet.rs`.
 
-The rate is matched in **whole sat/vB** because the vendored v5 Bob machine derives
-Alice's floor the same integer way (`protocol-v5/swap-machine/src/bob/mod.rs`:
-`ceil(alice_estimated_sat_per_vb) x 1.25`, then `ceil`). Bob reserving fractionally —
-152 sats on this 485-WU weight, or the legacy 154 — is below the 243-sat floor and fails
-`bob_make_psbt` input selection. At the 1 sat/vB testnet relay floor this yields
-`ceil(1 x 1.25) = 2` sat/vB and 243 sats (122 vB effective, logged as ~1.99 sat/vB).
-The premium is quantized: 2x at a 1 sat/vB base, 1.5x at 2, 1.33x at 3, and exactly
-1.25x at 4 (and every multiple of 4). `1.25x` and `1.5x` are indistinguishable at
-1-2 sat/vB because both round to the same whole sat/vB; v5 has no separate 1.5x
-constant (the only compiled v5 multiplier is the 1.25x lock buffer; the 2.0x redeem
-multiplier is advertised in `Message1`, and cancel/refund/punish are raw `base`).
+The rate is used in **whole sat/vB** (rounded up).
 Bob constructs the lock with this fixed policy fee; `V5_BOB_LOCK_PUBLISHED` records the
 actual PSBT weight, fee, and effective sat/vB, so any dilution from a change output is
 visible. `max_giveable_v5` reserves the same policy fee, not the internal wallet's flat
 1,000-sat minimum; a max-amount swap therefore spends the usable balance (99,500 of
 100,000 sats at the 500-sat minimum) instead of leaving an accidental change output.
 
-Alice checks the received lock against **half of the rate she advertised in `Message1.fee_rate`**, scaled by the actual lock PSBT weight. That floor is itself capped at 20% of the swap amount and 100,000 sats, and it never applies the internal wallet's flat 1,000-sat minimum. Bob's lock rate is `max(local, ceil(ceil(advertised) × 1.25))` whole sat/vB — 2x the
-advertised rate at a 1 sat/vB base, 1.5x at 2, 1.33x at 3, and 1.25x at 4 — always at
-or above Alice's 0.5x floor.
+Alice checks the received lock against **half of the rate she advertised in `Message1.fee_rate`**, scaled by the actual lock PSBT weight. That floor is itself capped at 20% of the swap amount and 100,000 sats, and it never applies the internal wallet's flat 1,000-sat minimum. Bob's lock rate is his own Dojo 99% next-block rate, so it meets that floor unless the seller's estimate is more than twice his; such a seller refuses the lock at setup, before anything is locked.
 
 ### Who pays which fee
 
 | Transaction | Broadcast by | Fee basis | When paid |
 |---|---|---|---|
-| Lock | Bob | integer ceil of 1.25x local/Alice rate on the 485-WU policy weight, at least 500 sats so any maker accepts it | Happy path |
+| Lock | Bob | Dojo next-block 99% rate (whole sat/vB) × the 485-WU lock weight, at least 500 sats so any maker accepts it | Happy path |
 | Redeem | Alice | base x redeem multiplier (2.0x Outpost; 2.5x upstream default) | Happy path |
 | Cancel | Bob | base | Failure path |
 | Full refund / early refund | Bob | base | Failure path |
@@ -213,7 +207,7 @@ future drift between the two engines.
 
 | Transaction | Legacy basis | Legacy fee @1 sat/vB | V5 basis | V5 fee @1 sat/vB | Δ |
 |---|---|---:|---|---:|---|
-| Lock | 123 vB × rate × 1.25 (target 2) | 154 | integer `ceil(ceil(rate)×1.25)` × 485 WU (122 vB) = 243, raised to the 500-sat cross-client minimum | 500 | **+346** — an Eigenwallet maker rejects locks below 500 sats |
+| Lock | 123 vB × rate × 1.25 (target 2) | 154 | Dojo 99% rate × 485 WU (122 vB) = 122, raised to the 500-sat cross-client minimum | 500 | **+346** — an Eigenwallet maker rejects locks below 500 sats |
 | Redeem | 140 vB × rate × 1.25 | 175 | `base × 2.0` (frozen, RBF-replaces cancel) | 362 | **+187** — minimum multiplier that still outbids the cancel |
 | Cancel | 150 vB × rate × **2.0** | 300 | `base` (frozen) | 181 | **−119** — upstream parity; a local multiplier breaks cross-client Message4 verification |
 | Full refund | 140 vB × rate × **2.0** | 280 | `base` (frozen) | 181 | **−99** — upstream parity; refund cannot self-bump (accepted upstream risk) |
@@ -222,11 +216,11 @@ future drift between the two engines.
 
 ### Legacy comparison at 10 sat/vB
 
-Same 100,000-sat deposit, advertised rate 10 sat/vB. `base = 10 × 181 = 1,810 sats`; lock rate `ceil(10 × 1.25) = 13 sat/vB`.
+Same 100,000-sat deposit, advertised rate 10 sat/vB. `base = 10 × 181 = 1,810 sats`; lock rate 10 sat/vB (our Dojo 99% rate, here equal to the seller's).
 
 | Transaction | Legacy @10 sat/vB | V5 @10 sat/vB | Δ |
 |---|---:|---:|---|
-| Lock | 123 vB × 10 × 1.25 = 1,538 | 13 sat/vB × 485 WU = 1,577 | **+39** — integer floor match |
+| Lock | 123 vB × 10 × 1.25 = 1,538 | 10 sat/vB × 485 WU = 1,213 | **−325** — no multiplier on the fresh lock |
 | Redeem | 140 vB × 10 × 1.25 = 1,750 | `2.0 × 1,810` = 3,620 | **+1,870** — protocol-minimum RBF multiplier |
 | Cancel | 150 vB × 10 × 2.0 = 3,000 | `base` = 1,810 | **−1,190** — upstream parity |
 | Full refund / early refund | 140 vB × 10 × 2.0 = 2,800 | `base` = 1,810 | **−990** — upstream parity |
@@ -238,7 +232,7 @@ Legacy values above use the legacy 123/140/150 vB templates and its 1.25×/2.0×
 **Deliberate v5 differences (updated 2026-11-05, per-tx buffers implemented in §341
 and removed the same day for upstream parity):**
 
-- Lock pays *more*: integer matching to Alice's maker floor (`ceil(ceil(rate)×1.25)` = 2 sat/vB at the floor) — underpaying fails setup input selection. Passes Eigenwallet's floor check (their floor = 50% of advertised rate × weight).
+- Lock: Dojo next-block 99% rate, no multiplier, at least 500 sats (2026-11-30; before, 1.25x and the higher of 99%/99.9%). Passes Eigenwallet's floor check (their floor = 50% of their estimate × weight, at least 500).
 - Redeem pays *more*: 2.0× base (the protocol minimum) still lets it RBF-replace an unconfirmed cancel; upstream defaults to 2.5×.
 - **Cancel/refund/punish = raw `base` (upstream parity).** The derivation formula lives in each client's code, not on the wire, so a local multiplier fails `Message4` signature verification on every cross-client swap. Old Outpost builds that still contain the §341 buffers must not be paired with new or Eigenwallet builds; current builds are upstream-compatible. The refund txid is surfaced in the swap log ("Refund transaction published: …").
 
@@ -282,7 +276,7 @@ testnet 42 blocks), and the refund broadcasts after that. Options considered:
 - v5 rate and fee limits: `xmr-btc-swap/protocol-v5/swap-core/src/bitcoin/fees.rs` (`SwapFeeRate`, `RedeemFeeMultiplier`, `SwapFeeInputs::calculate`)
 - v5 ASB snapshot: `xmr-btc-swap/swap/src/asb/v5_quote.rs` (`V5SnapshotProvider`)
 - v5 Bob fee assignment: `xmr-btc-swap/protocol-v5/swap-machine/src/bob/mod.rs`
-- v5 Alice-derived lock floor: same file (`ceil(ceil(advertised sat/vB) × 1.25)`); Outpost mirror in `xmr-btc-swap/swap/src/bitcoin/wallet.rs` (`estimate_v5_lock_policy_fee`, `max_giveable_v5`)
+- v5 lock fee: `xmr-btc-swap/swap/src/bitcoin/wallet.rs` (`estimate_v5_lock_policy_fee`, `max_giveable_v5`); the Bob machine uses it unchanged (`swap-machine/src/bob/mod.rs`)
 - Generic 1,000-sat recommended-fee bound (not used for swap fees): `xmr-btc-swap/bitcoin-wallet/src/wallet.rs` (`MIN_ABSOLUTE_TX_FEE`)
 - Withdraw broadcast (Dojo `pushTx`, no Electrum fallback): `app/src/main/java/swap/wallet/SwapsWallet.java` (`broadcastWithdraw`)
 - v5 Alice lock floor: `xmr-btc-swap/protocol-v5/swap-p2p/src/protocols/swap_setup/alice.rs`

@@ -22,15 +22,18 @@ public final class HeartbeatText {
         return tick * periodSeconds;
     }
 
+    /**
+     * "Still preparing swap... 1m". The note about slow Tor is said once, at the first minute: repeated in a long
+     * parenthesis every 30 s it buried the lines that mattered (2026-11-30).
+     */
     public static String preparingSwap(long seconds) {
         return "Still preparing swap... " + elapsed(seconds)
-                + " elapsed (Bitcoin wallet scan / Dojo / Monero setup, all over Tor"
-                + (seconds >= 60 ? "; slow Tor circuits can add a minute or two)." : ").");
+                + (seconds == 60 ? " (everything goes over Tor; slow connections can add a minute or two)" : "");
     }
 
+    /** "Still resuming swap... 1m", with the Tor note once, at the first minute (as {@link #preparingSwap}). */
     public static String resumingSwap(long seconds) {
         return "Still resuming swap... " + elapsed(seconds)
-                + " elapsed (Bitcoin wallet scan / Dojo / Monero setup / redeem sweep, all over Tor"
-                + (seconds >= 60 ? "; slow Tor circuits can add a minute or two)." : ").");
+                + (seconds == 60 ? " (loading the wallets over Tor; slow connections can add a minute or two)" : "");
     }
 }

@@ -26,13 +26,15 @@ import java.util.UUID;
 // TODO: link tx ids to explorers
 
 public class SwapListenerImpl implements SwapListener {
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(SwapListenerImpl.class);
+
     static final String STATUS_REFUND_PENDING = "Refund pending";
     static final String STATUS_CANCEL_BROADCAST = "Cancel broadcast";
     static final String STATUS_REFUND_BROADCAST = "Refund broadcast";
     static final String LOG_REFUND_PATH_ARMED =
-            "Bitcoin lock is confirmed; refund timelock pending. No cancel or refund transaction has been broadcast yet.";
+            "The swap is going to refund: the cancel goes out once the lock timelock has passed, then the refund.";
     static final String LOG_REFUND_WAIT =
-            "The client retries each minute. The refund transaction is created only after the lock timelock and the cancel confirmation; no action needed.";
+            "Keep the client running; no action needed.";
 
     static final long XMR_FINALITY_CONFIRMATIONS = 10;
     static final String LOG_XMR_FINAL =
@@ -58,7 +60,19 @@ public class SwapListenerImpl implements SwapListener {
 
     @Override
     public void printSwapLogLn(String message) {
-        mainController.printSwapLogLn(LogType.INFO, message, false);
+        mainController.printSwapLogLn(engineLineType(message), message, false);
+    }
+
+    /**
+     * The engine's plain log lines are INFO, except the ones that need the user's attention while nothing is
+     * wrong with their funds yet: an offline seller after the Monero lock is a warning (2026-11-30).
+     */
+    static LogType engineLineType(String message) {
+        if (message != null && (message.startsWith("The seller is not reachable")
+                || message.startsWith("Still waiting for the seller"))) {
+            return LogType.WARN;
+        }
+        return LogType.INFO;
     }
 
     public void printSwapLogLn(LogType logType, String message, boolean clearfields, boolean kill) {
@@ -99,8 +113,10 @@ public class SwapListenerImpl implements SwapListener {
             swapsController.updateGui(() -> {
                 swapsController.setSwapImage(addressQrCode, "Send BTC (you control this address)", true);
             });
-        } catch (Exception e) {
-            System.err.println("Error generating QR Image: " + e.getMessage());
+        } catch (Exception | LinkageError e) {
+            // LinkageError too: the QR library fails to load (as an Error) when the runtime lacks jdk.charsets,
+            // and a missing QR code must never stop the rest of this update.
+            System.err.println("Error generating QR Image: " + e);
         }
 
         // The order's maximum is the seller's live advertised max (the quote
@@ -241,7 +257,9 @@ public class SwapListenerImpl implements SwapListener {
 
             swapsController.setSwapStatus("XMR lock proof received - waiting for confirmations");
             swapsController.setSwapStatusDetail(xmrLockTxid, "XMR TX"); // TODO: link to xmr explorer
-            swapsController.setSwapStep(3, "awaiting confirmations");
+            // Short like "3/10 confs": "awaiting confirmations" did not fit beside "XMR locked" (cut to
+            // "awaiting confirmat...", 2026-11-30). The count replaces it within seconds.
+            swapsController.setSwapStep(3, "confirming");
         });
 
         HelperSwapsDb.getInstance().setLockTxid(SwapCoin.XMR, swapId, xmrLockTxid);
@@ -465,7 +483,8 @@ public class SwapListenerImpl implements SwapListener {
 
         printSwapLogLn(LogType.SUCCESS, "Successfully transferred Monero to wallet for swap: " + completedSwap.swapId(), false, true);
         long[] received = xmrReceived.remove(completedSwap.swapId());
-        if (received != null) printSwapLogLn(SwapReceived.logLine(received[0], received[1]));
+        // Green like the line above it: it is part of the same success.
+        if (received != null) printSwapLogLn(LogType.SUCCESS, SwapReceived.logLine(received[0], received[1]), false, false);
 
         // Step 15: Redeemed XMR - 100% complete
         swapsController.updateGui(() -> {
@@ -491,10 +510,10 @@ public class SwapListenerImpl implements SwapListener {
             swapsController.cancelButton.setDisable(false);
             swapsController.setProgress(1.0f / 15.0f);
             swapsController.setSwapStatus(STATUS_REFUND_PENDING, "#be7327");
-            swapsController.setSwapStatusDetail(swapId, "Waiting for the lock timelock; no cancel or refund transaction has been broadcast yet.");
+            swapsController.setSwapStatusDetail(swapId, "The cancel goes out once the lock timelock has passed, then the refund.");
             swapsController.setSwapStep(2, "confirmed");
             swapsController.setLockIcon(SwapIconType.REFUND_PENDING);
-            Tooltip.install(swapsController.swapIcon, new Tooltip("Refund pending - waiting for timelock; no transaction broadcast"));
+            Tooltip.install(swapsController.swapIcon, new Tooltip("Refund pending - the cancel goes out once the lock timelock has passed"));
         });
 
         historyController.refreshHistoryList();
@@ -513,15 +532,15 @@ public class SwapListenerImpl implements SwapListener {
             swapsController.cancelButton.setDisable(false);
             swapsController.setProgress(-1.0f);
             swapsController.setSwapStatus(STATUS_CANCEL_BROADCAST, "#be7327");
-            swapsController.setSwapStatusDetail(btcCancelTxid, "Cancel transaction broadcast; waiting for confirmation before the refund.");
+            swapsController.setSwapStatusDetail(btcCancelTxid, "Cancel transaction broadcast; the refund follows.");
             swapsController.markSwapCanceledStep();
             swapsController.setLockIcon(SwapIconType.CANCEL_PENDING);
-            Tooltip.install(swapsController.swapIcon, new Tooltip("Cancel transaction broadcast - refund pending confirmation"));
+            Tooltip.install(swapsController.swapIcon, new Tooltip("Cancel transaction broadcast - the refund follows"));
         });
 
         historyController.refreshHistoryList();
         printSwapLogLn(LogType.WARN, "Bitcoin cancel transaction broadcast: " + btcCancelTxid, false, false);
-        printSwapLogLn(LogType.INFO, "The cancel is now in the mempool. The refund transaction is created only after the cancel confirms; keep the client running - no action needed.", false, false);
+        printSwapLogLn(LogType.INFO, "The refund goes out next. Keep the client running; no action needed.", false, false);
     }
 
     @Override
@@ -609,11 +628,61 @@ public class SwapListenerImpl implements SwapListener {
                 + swap.model.SellerFeeAllowance.approxRate(ourEstimate) + "). Nothing was locked.");
     }
 
+    /**
+     * The seller's final offer: shown for confirmation before the swap commits to locking Bitcoin
+     * (0.1.1 #3). The engine waits for the answer; anything but "Lock BTC" ends the swap with
+     * nothing spent.
+     */
+    @Override
+    public void onLockApprovalRequested(String swapId, String detailsJson) {
+        swap.model.LockApproval offer;
+        try {
+            offer = swap.model.LockApproval.fromJson(detailsJson);
+        } catch (Exception e) {
+            swap.client.ClientSwap.answerLockApproval(swapId, false);
+            return;
+        }
+        printSwapLogLn("The seller's final offer: " + offer.youReceive() + " for " + swap.model.LockApproval.btc(offer.btcLockSats)
+                + ". Waiting for your confirmation (" + offer.timeoutSecs + " s); nothing is locked yet.");
+        swapsController.updateGui(() -> {
+            try {
+                swap.gui.controller.popups.PopupConfirmLock.show(appWindow(swapsController.cancelButton), offer, approved -> {
+                    swap.client.ClientSwap.answerLockApproval(swapId, approved);
+                    printSwapLogLn(approved ? "Swap confirmed; locking Bitcoin." : "Swap not confirmed; nothing was locked.");
+                });
+            } catch (RuntimeException e) {
+                // Never leave the engine waiting for an answer that cannot come: say no, nothing is locked.
+                log.error("Could not show the lock confirmation", e);
+                swap.client.ClientSwap.answerLockApproval(swapId, false);
+                printSwapLogLn(LogType.ERROR, "Could not show the confirmation window, so nothing was locked. Start the swap again.", false, false);
+            }
+        });
+    }
+
+    /**
+     * The window a swap popup belongs to. The Swaps page's own window when that page is on screen; else any
+     * showing app window; else none (the popup then opens on its own). Looking only at the Swaps page
+     * crashed the lock confirmation when another page was open (2026-11-27, Withdraw): the window never
+     * appeared and the engine waited out the 120 s for nothing.
+     */
+    static javafx.stage.Stage appWindow(javafx.scene.Node swapsPageNode) {
+        javafx.scene.Scene scene = swapsPageNode == null ? null : swapsPageNode.getScene();
+        if (scene != null && scene.getWindow() instanceof javafx.stage.Stage stage) {
+            return stage;
+        }
+        return javafx.stage.Window.getWindows().stream()
+                .filter(javafx.stage.Window::isShowing)
+                .filter(window -> window instanceof javafx.stage.Stage)
+                .map(window -> (javafx.stage.Stage) window)
+                .findFirst()
+                .orElse(null);
+    }
+
     /** "Try another seller" (default) or accept this seller's rate for one new swap (S-01). */
     private void offerSellerFeeRetry(long[] refusal) {
         swapsController.updateGui(() -> {
             String peer = swapsController.libp2pPeerTextField.getText();
-            javafx.stage.Stage owner = (javafx.stage.Stage) swapsController.cancelButton.getScene().getWindow();
+            javafx.stage.Stage owner = appWindow(swapsController.cancelButton);
             if (!swap.gui.controller.popups.PopupActiveSwapWarning.confirmSellerFee(owner, refusal[0], refusal[1], refusal[2])) {
                 return;
             }
@@ -711,15 +780,18 @@ public class SwapListenerImpl implements SwapListener {
             restart(error, swapId, null); // the user cancelled: restart() ends it quietly
             return;
         }
+        // This attempt is over: its "Still preparing" timer must stop (it printed one more line after the error).
+        swapsController.stopPreparingHeartbeat();
         swapsController.updateGui(() -> {
-            swapsController.setSwapStatus("Quote failed - reconnecting to seller...", "#be7327");
+            swapsController.setSwapStatus(isBitcoinServerError(error) ? "Bitcoin server not answering - retrying..."
+                    : "Quote failed - reconnecting to seller...", "#be7327");
             swapsController.setLockIcon(SwapIconType.SYNCING);
             swapsController.cancelButton.setDisable(false);
             Tooltip.install(swapsController.swapIcon, new Tooltip("Retrying seller quote"));
             swapsController.setSwapStatusDetail(swapId, "Swap ID");
         });
 
-        restart("Error getting quote from seller. Retrying..." + error, swapId, null);
+        restart(error, swapId, null, true);
     }
 
     @Override
@@ -836,6 +908,21 @@ public class SwapListenerImpl implements SwapListener {
     }
 
     private void restart(String errorMessage, String swapId, SwapErrorType errorType) {
+        restart(errorMessage, swapId, errorType, false);
+    }
+
+    /**
+     * Seconds to wait before restart number {@code count} of a swap. A failed quote comes before any
+     * deposit, so nothing is at stake and the first wait is 10 s; every other restart keeps the 60 s
+     * start (§42/§82: some come after Bitcoin may be locked). Both double per repeat up to 10 minutes,
+     * so a failure that keeps coming back still backs off.
+     */
+    static long restartDelaySeconds(int count, boolean quoteStage) {
+        long base = quoteStage ? 10L : 60L;
+        return Math.min(base * (1L << Math.min(count - 1, 6)), 600L);
+    }
+
+    private void restart(String errorMessage, String swapId, SwapErrorType errorType, boolean quoteStage) {
         boolean afterLock = errorType == SwapErrorType.SwapInterrupted;
         if (!shouldRetry(afterLock, swap.model.UserDisconnect.happened())) {
             // The user cancelled this swap: a seller error that arrives afterwards must not start it again.
@@ -848,16 +935,18 @@ public class SwapListenerImpl implements SwapListener {
             });
             return;
         }
-        printSwapLogLn(LogType.ERROR, errorMessage, false, true);
         int count = restartCounts.merge(swapId, 1, Integer::sum);
-        long delaySeconds = Math.min(60L * (1L << Math.min(count - 1, 4)), 600L);
+        long delaySeconds = restartDelaySeconds(count, quoteStage);
+        printSwapLogLn(LogType.ERROR, quoteStage
+                ? quoteRetryLogLine(errorMessage, GUISwap.appSwap == null ? null : GUISwap.appSwap.getElectrumServer(), delaySeconds)
+                : errorMessage, false, true);
         swapsController.updateGui(() -> {
             swapsController.cancelButton.setDisable(false);
             // Without this the panel kept saying "Preparing" while the swap was
             // actually failed and waiting out the backoff.
             swapsController.setSwapStatus("Retrying", "#d4a017");
             swapsController.setSwapStatusDetail(
-                    restartDetail(afterLock, delaySeconds),
+                    quoteStage ? quoteRetryDetail(errorMessage, delaySeconds) : restartDetail(afterLock, delaySeconds),
                     userFacingError(errorMessage));
         });
         if (count > 1) {
@@ -882,11 +971,59 @@ public class SwapListenerImpl implements SwapListener {
                         historyController.resumeSwap(swapId);
                         return;
                     }
+                    if (quoteStage) swapsController.noteRetry();
                     swapDataOptional.ifPresentOrElse(swapData -> historyController.resumeSwap(swapData.swapId()), () -> swapsController.startSwap(swapsController.getMoneroAddressText(), swapsController.getLibp2pPeerText(), swapsController.getRefundAddress(), UUID.randomUUID().toString()));
                 } catch (Exception ignored) {
                 }
             });
         });
+    }
+
+    /**
+     * The status line while a failed quote waits to be asked again: says the seller could not be reached
+     * when the request got no answer or no connection, instead of "Setup failed".
+     */
+    static String quoteRetryDetail(String error, long delaySeconds) {
+        if (isBitcoinServerError(error)) {
+            return "Can't reach your Bitcoin server; trying again in " + delaySeconds + "s";
+        }
+        String lowered = error == null ? "" : error.toLowerCase(Locale.ROOT);
+        boolean unreachable = lowered.contains("timeout") || lowered.contains("failed to dial")
+                || lowered.contains("connection was closed") || lowered.contains("connection closed");
+        return (unreachable ? "Couldn't reach the seller over Tor" : "Couldn't get a quote from the seller")
+                + "; trying again in " + delaySeconds + "s";
+    }
+
+    /**
+     * The engine's "quote" step also asks the Bitcoin (Electrum) server for the network's minimum fee. When that
+     * server is down the failure is ours, not the seller's (2026-11-30: "Error getting quote from seller.
+     * Retrying...Failed to fetch min relay fee from Electrum, and no mempool.space client available").
+     */
+    static boolean isBitcoinServerError(String error) {
+        String lowered = error == null ? "" : error.toLowerCase(Locale.ROOT);
+        return lowered.contains("electrum") || lowered.contains("relay fee");
+    }
+
+    /** "kittycp2….onion" for an onion, else the host: enough to recognise the server in Settings. */
+    static String serverName(String url) {
+        if (url == null || url.isBlank()) return null;
+        String host = url.replaceFirst("^[a-z]+://", "");
+        int colon = host.lastIndexOf(':');
+        if (colon > 0) host = host.substring(0, colon);
+        return host.endsWith(".onion") && host.length() > 14 ? host.substring(0, 8) + "\u2026.onion" : host;
+    }
+
+    /** The log line for a failed quote that will be retried: what failed, on whose side, and when it tries again. */
+    static String quoteRetryLogLine(String error, String bitcoinServer, long delaySeconds) {
+        String again = "Trying again in " + delaySeconds + "s.";
+        if (isBitcoinServerError(error)) {
+            String name = serverName(bitcoinServer);
+            return "Can't reach your Bitcoin server" + (name == null ? "" : " (" + name + ")") + ". " + again
+                    + " If this repeats, choose another server in Settings \u2192 Electrum, or turn on Electrum Failover.";
+        }
+        String detail = quoteRetryDetail(error, delaySeconds);
+        String who = detail.substring(0, detail.indexOf(';'));
+        return who + " (" + logError(error) + "). " + again;
     }
 
     /** The status line while a restart waits out its backoff. */

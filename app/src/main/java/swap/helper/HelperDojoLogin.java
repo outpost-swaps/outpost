@@ -1,11 +1,6 @@
 package swap.helper;
 
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.InetSocketAddress;
-import java.net.Proxy;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -60,31 +55,17 @@ public final class HelperDojoLogin {
         if (login == null || apiKey == null || apiKey.isBlank()) {
             return new Result(Outcome.UNEXPECTED, "Enter the Dojo's URL (http:// or https://) and API key first.");
         }
-        HttpURLConnection connection = null;
         try {
-            Proxy tor = new Proxy(Proxy.Type.SOCKS, new InetSocketAddress("127.0.0.1", socksPort));
-            connection = (HttpURLConnection) URI.create(login).toURL().openConnection(tor);
-            connection.setRequestMethod("POST");
-            connection.setConnectTimeout(TIMEOUT_MILLIS);
-            connection.setReadTimeout(TIMEOUT_MILLIS);
-            connection.setDoOutput(true);
-            connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+            URI.create(login).toURL(); // an unusable URL is told apart from an unreachable Dojo
             byte[] body = ("apikey=" + URLEncoder.encode(apiKey.trim(), StandardCharsets.UTF_8)).getBytes(StandardCharsets.UTF_8);
-            try (OutputStream out = connection.getOutputStream()) {
-                out.write(body);
-            }
-            int status = connection.getResponseCode();
-            InputStream stream = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
-            String text = stream == null ? "" : new String(stream.readNBytes(64 * 1024), StandardCharsets.UTF_8);
-            return interpret(status, text);
+            // Through HelperTorHttp: the Dojo's host name is resolved by Tor, not by this machine.
+            HelperTorHttp.Response response = HelperTorHttp.request(socksPort, "POST", login,
+                    "application/x-www-form-urlencoded", body, null, TIMEOUT_MILLIS, 64 * 1024);
+            return interpret(response.status(), response.body());
         } catch (IOException e) {
             return new Result(Outcome.UNREACHABLE, "Could not reach the Dojo: " + HelperDojoDirectoryLoader.reason(e) + ".");
         } catch (RuntimeException e) {
             return new Result(Outcome.UNEXPECTED, "Could not use that URL.");
-        } finally {
-            if (connection != null) {
-                connection.disconnect();
-            }
         }
     }
 }

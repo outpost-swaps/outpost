@@ -37,20 +37,67 @@ public final class HelperOwnNodes {
         return colon >= 0 ? s.substring(0, colon) : s;
     }
 
-    /** localhost, loopback and private-network addresses. */
+    /**
+     * This machine or the user's own network: localhost, loopback, the private IPv4 ranges,
+     * IPv4 link-local, IPv6 unique-local and link-local, and multicast-DNS {@code *.local} names.
+     * The same rule as the engine ({@code bitcoin_wallet::tor_policy::host_is_local}): these are
+     * reached directly, because Tor refuses them. Any other name goes through Tor.
+     */
     public static boolean isLocal(String url) {
-        String h = host(url);
-        if (h.equals("localhost") || h.equals("::1") || h.endsWith(".local")) {
+        return isLocalHost(host(url));
+    }
+
+    /** {@link #isLocal} for a bare host (IPv6 without brackets). */
+    public static boolean isLocalHost(String host) {
+        if (host == null) {
+            return false;
+        }
+        String h = host.trim().toLowerCase();
+        if (h.startsWith("[") && h.endsWith("]")) {
+            h = h.substring(1, h.length() - 1);
+        }
+        if (h.endsWith(".")) {
+            h = h.substring(0, h.length() - 1);
+        }
+        if (h.equals("localhost") || (h.length() > ".local".length() && h.endsWith(".local"))) {
             return true;
+        }
+        if (h.contains(":")) {
+            return isLocalIpv6(h);
         }
         String[] p = h.split("\\.");
         if (p.length != 4) {
             return false;
         }
         try {
-            int a = Integer.parseInt(p[0]);
-            int b = Integer.parseInt(p[1]);
-            return a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b <= 31);
+            int[] octets = new int[4];
+            for (int i = 0; i < 4; i++) {
+                octets[i] = Integer.parseInt(p[i]);
+                if (octets[i] < 0 || octets[i] > 255) {
+                    return false;
+                }
+            }
+            int a = octets[0];
+            int b = octets[1];
+            return a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b <= 31)
+                    || (a == 169 && b == 254);
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    /** IPv6 loopback, unique-local (fc00::/7) and link-local (fe80::/10). */
+    private static boolean isLocalIpv6(String h) {
+        if (h.equals("::1")) {
+            return true;
+        }
+        int colon = h.indexOf(':');
+        if (colon <= 0 || colon > 4) {
+            return false;
+        }
+        try {
+            int first = Integer.parseInt(h.substring(0, colon), 16);
+            return (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80;
         } catch (NumberFormatException e) {
             return false;
         }

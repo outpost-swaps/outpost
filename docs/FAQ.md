@@ -99,7 +99,7 @@ SWAPS_DEPOSIT -> LOCK -> (cancel timelock expires) -> CANCEL transaction (to ano
 SWAPS_DEPOSIT -> LOCK -> (cancel timelock expires) -> CANCEL -> (punish timelock expires) -> PUNISH transaction (to SWAPS_ASB, native SegWit) -> XMR remains locked by the protocol
 
 ## Does this run over Tor?
-Yes. The GUI requires Tor and has no Tor-off mode, and it makes no direct clearnet connections. Dojo, Electrum, Monero, rendezvous, and swap traffic go through Tor. Curated Electrum/Monero fallbacks are used only if you enable the failover settings (off by default); some of them are clearnet addresses reached through Tor, so they use a Tor exit; onion-only operation is under consideration. See [Privacy and network routing](PRIVACY.md). The status icon reports local Tor readiness; it does not certify reachability of every remote service.
+Yes. The GUI requires Tor and has no Tor-off mode, and it makes no direct clearnet connections. Dojo, Electrum, Monero, rendezvous, and swap traffic go through Tor. Curated Electrum/Monero fallbacks are used only while failover is on (the default for the app's public servers and nodes, never for your own); some of them are clearnet addresses reached through Tor, so they use a Tor exit; onion-only operation is under consideration. See [Privacy and network routing](PRIVACY.md). The status icon reports local Tor readiness; it does not certify reachability of every remote service.
 
 ## What is the source of the BTC?
 For a buyer, BTC is selected from the paired Ashigaru accounts shown in the Withdraw/Swaps UI. As an ASB, received BTC goes to its separate ASB account. Auto-Tx0 can optionally mix eligible ASB BTC from the [Settings](SETTINGS.md) page.

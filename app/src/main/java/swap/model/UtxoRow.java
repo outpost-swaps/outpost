@@ -38,7 +38,7 @@ public class UtxoRow {
     }
 
     public String getValueBtc() {
-        return Coin.valueOf(utxo.value).toPlainString();
+        return swap.wallet.SwapsWallet.toBtcString(Coin.valueOf(utxo.value));
     }
 
     public long getValueSats() {

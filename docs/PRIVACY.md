@@ -24,7 +24,7 @@
 
 Outpost requires Tor and has no Tor-off mode. It does not make direct clearnet connections.
 
-"Tor-routed" is not the same as "onion-only." Some curated fallback servers are clearnet addresses reached **through Tor**; they are used only if you enable Electrum or Daemon Failover in [Settings](SETTINGS.md) (both are off by default, so only the server or daemon you selected is used). They require a Tor exit node, which can see the destination server. Onion services do not require an exit node.
+"Tor-routed" is not the same as "onion-only." Some curated fallback servers are clearnet addresses reached **through Tor**; they are used only while Electrum or Daemon Failover is on in [Settings](SETTINGS.md). Failover is on by default when you use one of the app's public servers or nodes, and never applies to your own: a server or node marked as personal, or on your computer or home network, is the only one used. They require a Tor exit node, which can see the destination server. Onion services do not require an exit node.
 
 ## Current routing
 

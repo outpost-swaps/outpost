@@ -25,6 +25,16 @@ public class HelperPropertiesTest {
     public TemporaryFolder tmp = new TemporaryFolder();
 
     @Test
+    public void aPoolSizeThatNoLongerExistsMeansTheDefaultPool() {
+        // "0.01btc" was the old default; Settings showed 0.025 while mixing aimed for the largest pool.
+        assertEquals("0.025btc", HelperProperties.validPoolSize("0.01btc"));
+        assertEquals("0.025btc", HelperProperties.validPoolSize(null));
+        assertEquals("0.025btc", HelperProperties.validPoolSize("0.025btc"));
+        assertEquals("0.25btc", HelperProperties.validPoolSize("0.25btc"));
+        assertEquals(HelperProperties.DEFAULT_POOL_SIZE, HelperProperties.POOL_SIZES.get(0));
+    }
+
+    @Test
     public void dojoApiKeyMigratesFromPlaintextToPassphraseCiphertext() throws Exception {
         Properties props = new Properties();
         props.setProperty("cli.dojo.apiKey", "dojo-secret");

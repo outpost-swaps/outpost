@@ -1,3 +1,4 @@
+use crate::protocol_v5::core::bitcoin::ExpiredTimelocks;
 use crate::protocol_v5::core::monero::{BlockHeight, TransferProof};
 use crate::protocol_v5::p2p::protocols::encrypted_signature;
 use crate::protocol_v5::store::ProtocolV5Store;
@@ -6,6 +7,67 @@ use anyhow::{bail, Context, Result};
 use bitcoin::Transaction;
 use futures::FutureExt;
 use uuid::Uuid;
+
+/// The current time in UTC Unix seconds, as stored in `publish_deadline`.
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// The last moment the lock may still be broadcast (UTC Unix seconds). The seller stops
+/// waiting for the lock `lock_mempool_timeout` after it saved the swap (10 minutes on mainnet
+/// and testnet); half of it leaves a margin for propagation and clock differences, as
+/// Eigenwallet does.
+pub fn lock_publish_deadline(now_unix: i64, lock_mempool_timeout: std::time::Duration) -> i64 {
+    now_unix + (lock_mempool_timeout.as_secs() / 2) as i64
+}
+
+/// What to do with a signed lock that is still waiting to be published.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LateLock {
+    /// Before the deadline, or a swap saved before deadlines existed: publish as always.
+    InTime,
+    /// Past the deadline and never handed to a broadcaster: it never left the database,
+    /// so nobody can have it and the swap can be closed.
+    NeverSent,
+    /// Past the deadline, but a broadcast was attempted: it may be public. Only the
+    /// Bitcoin servers can say whether it can be closed.
+    MaybeSent,
+}
+
+pub fn judge_late_lock(
+    publish_deadline: Option<i64>,
+    now_unix: i64,
+    broadcast_attempted: bool,
+) -> LateLock {
+    match publish_deadline {
+        Some(deadline) if now_unix > deadline => {
+            if broadcast_attempted {
+                LateLock::MaybeSent
+            } else {
+                LateLock::NeverSent
+            }
+        }
+        _ => LateLock::InTime,
+    }
+}
+
+/// Returned by [`publish_lock`] when the lock was never sent and the seller no longer waits
+/// for it. The swap is already recorded as safely aborted.
+#[derive(Debug, thiserror::Error)]
+#[error("Too late to publish the Bitcoin lock: the seller no longer waits for it. It was never sent, so no Bitcoin is locked; your deposit stays in your swap wallet.")]
+pub struct LockTooLate;
+
+async fn store_safely_aborted(store: &dyn ProtocolV5Store, swap_id: Uuid) -> Result<()> {
+    store
+        .store_bob(
+            swap_id,
+            &db::bob::Bob::Done(db::bob::BobEndState::SafelyAborted),
+        )
+        .await
+}
 
 /// Build and persist Bob's signed Bitcoin lock before broadcasting it.
 ///
@@ -16,6 +78,7 @@ pub async fn prepare_lock(
     state2: machine::bob::State2,
     monero_wallet_restore_blockheight: BlockHeight,
     bitcoin_wallet: &dyn bitcoin_wallet::BitcoinWallet,
+    lock_mempool_timeout: std::time::Duration,
 ) -> Result<(machine::bob::State3, Transaction)> {
     let (state3, tx_lock) = state2.lock_btc().await?;
     let btc_lock_tx_signed = bitcoin_wallet
@@ -30,7 +93,7 @@ pub async fn prepare_lock(
                 btc_lock_tx_signed: btc_lock_tx_signed.clone(),
                 state3: state3.clone(),
                 monero_wallet_restore_blockheight,
-                publish_deadline: None,
+                publish_deadline: Some(lock_publish_deadline(now_unix(), lock_mempool_timeout)),
                 broadcast_attempted: false,
             },
         )
@@ -39,21 +102,183 @@ pub async fn prepare_lock(
     Ok((state3, btc_lock_tx_signed))
 }
 
+/// How long after the publish deadline a lock that may have been sent is left alone before
+/// the Bitcoin servers are asked whether they have it. A broadcast reaches the servers within
+/// seconds; this margin covers a slow or briefly unreachable server, so a lock that did go out
+/// is not mistaken for one that did not.
+pub const LATE_LOCK_GRACE_SECS: i64 = 600;
+
+/// What resume should do with a signed lock that is still waiting to be published.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LateLockAction {
+    /// Resume as before (publish, or watch a lock that is already public).
+    Resume,
+    /// The swap was recorded as safely aborted; no BTC is locked.
+    Closed,
+    /// A lock that may have been sent is past its deadline but inside the grace period: do
+    /// not send it again, ask again after this many seconds.
+    CheckAgainIn(u64),
+}
+
+/// A transaction looked up in the history of one particular script: the servers know the lock
+/// if it appears in the history of the lock output or of any coin it spends.
+struct SeenIn {
+    txid: bitcoin::Txid,
+    script: bitcoin::ScriptBuf,
+}
+
+impl bitcoin_wallet::Watchable for SeenIn {
+    fn id(&self) -> bitcoin::Txid {
+        self.txid
+    }
+
+    fn script(&self) -> bitcoin::ScriptBuf {
+        self.script.clone()
+    }
+}
+
+/// On resume: close a swap whose signed lock is past its deadline and that nobody can have.
+///
+/// A swap that stopped before or while publishing its lock used to republish it whenever it
+/// next resumed, however late. The seller stops waiting after about ten minutes, so a late
+/// lock only ties up the BTC until the cancel timelock and costs the cancel and refund fees.
+///
+/// A lock that was never handed to a broadcaster is closed at once. A lock that may have been
+/// sent is never sent again after its deadline; once the grace period has passed, it is closed
+/// only if the servers know it neither by the lock output's script (unique to this swap) nor
+/// by the script of any deposit coin it spends. If they know it, it is public and the swap
+/// resumes (and refunds if it must). An error means the servers could not say; the caller then
+/// resumes as before, so a refund can never be lost.
+pub async fn close_late_lock(
+    store: &dyn ProtocolV5Store,
+    swap_id: Uuid,
+    bitcoin_wallet: &dyn bitcoin_wallet::BitcoinWallet,
+    now_unix: i64,
+) -> Result<LateLockAction> {
+    let Some(db::bob::Bob::BtcLockReadyToPublish {
+        btc_lock_tx_signed,
+        state3,
+        publish_deadline,
+        broadcast_attempted,
+        ..
+    }) = store.load_bob(swap_id).await?
+    else {
+        return Ok(LateLockAction::Resume);
+    };
+
+    match judge_late_lock(publish_deadline, now_unix, broadcast_attempted) {
+        LateLock::InTime => Ok(LateLockAction::Resume),
+        LateLock::NeverSent => {
+            tracing::warn!(%swap_id, lock_txid = %state3.tx_lock_id(), "V5_BOB_LATE_LOCK_CLOSED: the Bitcoin lock was never sent and the seller no longer waits for it, so the swap is closed and no BTC is locked");
+            store_safely_aborted(store, swap_id).await?;
+            Ok(LateLockAction::Closed)
+        }
+        LateLock::MaybeSent => {
+            let lock_txid = state3.tx_lock_id();
+            let lock_output = bitcoin_wallet
+                .status_of_script(&state3.tx_lock)
+                .await
+                .context("Could not ask the Bitcoin servers whether the late lock was published")?;
+            if !matches!(lock_output, bitcoin_wallet::ScriptStatus::Unseen) {
+                tracing::info!(%swap_id, status = ?lock_output, "The late Bitcoin lock is known to the servers, so the swap resumes");
+                return Ok(LateLockAction::Resume);
+            }
+
+            // `MaybeSent` means a deadline exists.
+            let decide_at = publish_deadline.unwrap_or(now_unix) + LATE_LOCK_GRACE_SECS;
+            if now_unix < decide_at {
+                let wait = (decide_at - now_unix) as u64;
+                tracing::info!(%swap_id, %lock_txid, wait_secs = wait, "The late Bitcoin lock is not known to the servers yet; it is not sent again, and the servers are asked again later");
+                return Ok(LateLockAction::CheckAgainIn(wait));
+            }
+
+            let psbt: crate::protocol_v5::core::bitcoin::PartiallySignedTransaction =
+                state3.tx_lock.clone().into();
+            for (index, input) in psbt.inputs.iter().enumerate() {
+                let Some(spent) = input.witness_utxo.as_ref() else {
+                    bail!("the saved lock does not say which coin input {index} spends, so it cannot be judged");
+                };
+                let status = bitcoin_wallet
+                    .status_of_script(&SeenIn {
+                        txid: lock_txid,
+                        script: spent.script_pubkey.clone(),
+                    })
+                    .await
+                    .context("Could not ask the Bitcoin servers about the deposit coins of the late lock")?;
+                if !matches!(status, bitcoin_wallet::ScriptStatus::Unseen) {
+                    tracing::info!(%swap_id, input = index, ?status, "The late Bitcoin lock is known to the servers by a deposit coin, so the swap resumes");
+                    return Ok(LateLockAction::Resume);
+                }
+            }
+            debug_assert_eq!(btc_lock_tx_signed.compute_txid(), lock_txid);
+
+            tracing::warn!(%swap_id, %lock_txid, "V5_BOB_LATE_LOCK_CLOSED: the Bitcoin lock is past its deadline and no server has seen it, by its output or by any coin it spends, so the swap is closed and no BTC is locked");
+            store_safely_aborted(store, swap_id).await?;
+            Ok(LateLockAction::Closed)
+        }
+    }
+}
+
 /// Broadcast the persisted Bitcoin lock and record that it is live.
 pub async fn publish_lock(
     store: &dyn ProtocolV5Store,
     swap_id: Uuid,
     wallet: &crate::bitcoin::Wallet,
 ) -> Result<bitcoin::Txid> {
+    publish_lock_with(store, swap_id, &**wallet, now_unix()).await
+}
+
+/// [`publish_lock`] with the wallet and the clock passed in (tests).
+pub async fn publish_lock_with(
+    store: &dyn ProtocolV5Store,
+    swap_id: Uuid,
+    wallet: &dyn bitcoin_wallet::BitcoinWallet,
+    now_unix: i64,
+) -> Result<bitcoin::Txid> {
     let Some(db::bob::Bob::BtcLockReadyToPublish {
         btc_lock_tx_signed,
         state3,
         monero_wallet_restore_blockheight,
-        ..
+        publish_deadline,
+        broadcast_attempted,
     }) = store.load_bob(swap_id).await?
     else {
         bail!("no signed protocol-5 Bitcoin lock is waiting to be published");
     };
+
+    if judge_late_lock(publish_deadline, now_unix, broadcast_attempted) == LateLock::MaybeSent {
+        // Past the deadline the lock is never sent again: the seller stopped waiting, so a
+        // new broadcast could only lock the BTC for nothing. Carry on only if it is public.
+        let status = wallet
+            .status_of_script(&state3.tx_lock)
+            .await
+            .context("Could not ask the Bitcoin servers whether the late lock was published")?;
+        if matches!(status, bitcoin_wallet::ScriptStatus::Unseen) {
+            bail!("The Bitcoin lock is past its deadline and the servers have not seen it, so it is not sent again; the swap will be checked again");
+        }
+    }
+
+    if !broadcast_attempted {
+        if judge_late_lock(publish_deadline, now_unix, false) == LateLock::NeverSent {
+            tracing::warn!(%swap_id, lock_txid = %state3.tx_lock_id(), "V5_BOB_LATE_LOCK_CLOSED: too late to publish the Bitcoin lock and it was never sent, so the swap is closed");
+            store_safely_aborted(store, swap_id).await?;
+            return Err(LockTooLate.into());
+        }
+        // Saved before the first broadcast. From here the lock may become public, so the
+        // swap can no longer be closed without asking the Bitcoin servers.
+        store
+            .store_bob(
+                swap_id,
+                &db::bob::Bob::BtcLockReadyToPublish {
+                    btc_lock_tx_signed: btc_lock_tx_signed.clone(),
+                    state3: state3.clone(),
+                    monero_wallet_restore_blockheight,
+                    publish_deadline,
+                    broadcast_attempted: true,
+                },
+            )
+            .await?;
+    }
 
     let lock_psbt: crate::protocol_v5::core::bitcoin::PartiallySignedTransaction =
         state3.tx_lock.clone().into();
@@ -64,9 +289,7 @@ pub async fn publish_lock(
     let effective_sat_per_vb = lock_fee
         .map(|fee| fee.to_sat() as f64 / lock_vsize as f64);
 
-    let (txid, _subscription) =
-        bitcoin_wallet::BitcoinWallet::ensure_broadcasted(&**wallet, btc_lock_tx_signed, "lock")
-            .await?;
+    let (txid, _subscription) = wallet.ensure_broadcasted(btc_lock_tx_signed, "lock").await?;
 
     tracing::info!(
         %txid,
@@ -301,19 +524,77 @@ pub async fn accept_xmr_lock(
     Ok(state4)
 }
 
-/// Send Bob's encrypted redeem signature and persist the sent state.
+/// Returned by [`send_redeem_encrypted_signature`] when the cancel timelock has already
+/// expired: the signature is not sent, and the swap goes on to cancel and refund.
+#[derive(Debug, thiserror::Error)]
+#[error("The cancel timelock has expired, so the redeem signature is not sent; the swap goes on to cancel and refund.")]
+pub struct SignatureTooLate;
+
+/// Audit M-3: the signature is sent only while the cancel timelock is still closed. The
+/// buyer reaches this point after the Monero finality wait (20 minutes or more), so the
+/// timelock is read again here instead of trusting an older reading. Redeem and cancel spend
+/// the same output, so a late signature could not lose funds, but it would race the seller's
+/// redeem against our cancel for no reason. A timelock that cannot be read is an error: the
+/// signature is not sent until it can be.
+pub async fn ensure_signature_still_allowed(
+    state4: &machine::bob::State4,
+    bitcoin_wallet: &dyn bitcoin_wallet::BitcoinWallet,
+) -> Result<ExpiredTimelocks> {
+    let timelock = state4
+        .expired_timelock(bitcoin_wallet)
+        .await
+        .context("Could not read the cancel timelock before sending the redeem signature, so it is not sent yet")?;
+    if timelock.cancel_timelock_expired() {
+        tracing::warn!(?timelock, "V5_BOB_SIGNATURE_TOO_LATE: the cancel timelock has expired, so the redeem signature is not sent");
+        return Err(SignatureTooLate.into());
+    }
+    Ok(timelock)
+}
+
+/// Send Bob's encrypted redeem signature and persist the sent state, but only while the cancel
+/// timelock is still closed ([`ensure_signature_still_allowed`]).
 pub async fn send_redeem_encrypted_signature(
     store: &dyn ProtocolV5Store,
     swap_id: Uuid,
     state4: machine::bob::State4,
     handle: &BobEventLoopHandle,
+    bitcoin_wallet: &dyn bitcoin_wallet::BitcoinWallet,
+    on_seller_unreachable: &dyn Fn(String),
 ) -> Result<()> {
-    handle
-        .send_encrypted_signature(encrypted_signature::Request {
-            swap_id,
-            tx_redeem_encsig: state4.tx_redeem_encsig(),
-        })
-        .await?;
+    // A seller that cannot be reached is waited for HERE, in this step, until it answers or the
+    // cancel timelock opens. Failing instead made the caller tear the whole swap down and resume it
+    // from scratch every few minutes: wallets reloaded, the lock proof and confirmations replayed,
+    // the progress steps jumped back (mainnet swap 9eb1d760, 2026-11-30, seller offline for hours).
+    let mut said_at: Option<std::time::Instant> = None;
+    let mut attempts = 0u32;
+    loop {
+        let timelock = ensure_signature_still_allowed(&state4, bitcoin_wallet).await?;
+        match handle
+            .send_encrypted_signature(encrypted_signature::Request {
+                swap_id,
+                tx_redeem_encsig: state4.tx_redeem_encsig(),
+            })
+            .await
+        {
+            Ok(()) => {
+                if attempts > 0 {
+                    on_seller_unreachable(SELLER_BACK_TEXT.to_owned());
+                }
+                break;
+            }
+            Err(error) if seller_unreachable(&error) => {
+                attempts += 1;
+                let refund_in = blocks_until_refund(&timelock).map(|blocks| (blocks, bitcoin_wallet.latest_block_height()));
+                tracing::warn!(attempts, error = %format!("{error:#}"), ?refund_in, "V5_BOB_SELLER_UNREACHABLE: redeem signature not delivered yet");
+                if said_at.is_none_or(|at| at.elapsed() >= SELLER_UNREACHABLE_SAY_EVERY) {
+                    on_seller_unreachable(seller_unreachable_text(said_at.is_none(), attempts, refund_in));
+                    said_at = Some(std::time::Instant::now());
+                }
+                tokio::time::sleep(SELLER_UNREACHABLE_PAUSE).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 
     store
         .store_bob(
@@ -326,6 +607,89 @@ pub async fn send_redeem_encrypted_signature(
         .await?;
 
     Ok(())
+}
+
+/// How often the "seller is offline" line is repeated while waiting, and the pause between attempts
+/// (each attempt itself waits up to 3 minutes for a connection).
+const SELLER_UNREACHABLE_SAY_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+const SELLER_UNREACHABLE_PAUSE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The signature could not be delivered because the seller could not be reached (no connection,
+/// dial failure, timeout, dropped connection): worth waiting for, unlike any other failure.
+pub fn seller_unreachable(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}").to_lowercase();
+    ["no connection to the seller", "failed to dial", "timeout", "timed out", "connection closed", "connection was closed", "connectionclosed"]
+        .iter()
+        .any(|needle| text.contains(needle))
+}
+
+/// Shown once the signature gets through after the seller was unreachable.
+pub const SELLER_BACK_TEXT: &str = "The seller is back online: your redeem signature was delivered.";
+
+/// How many Bitcoin blocks until the cancel timelock opens and the automatic refund starts, when the
+/// timelock reading says so.
+pub fn blocks_until_refund(timelock: &ExpiredTimelocks) -> Option<u32> {
+    match timelock {
+        ExpiredTimelocks::None { blocks_left } => Some(*blocks_left),
+        _ => None,
+    }
+}
+
+/// `refund`: blocks until the refund and, when known, the latest block height.
+fn refund_sentence(refund: Option<(u32, Option<u32>)>) -> String {
+    let Some((blocks, latest)) = refund else {
+        return "If the seller stays offline, your Bitcoin is refunded automatically once the refund timelock opens.".to_owned();
+    };
+    let count = if blocks == 1 { "1 block".to_owned() } else { format!("{blocks} blocks") };
+    let at = latest.map(|now| format!(" (at block {})", now + blocks)).unwrap_or_default();
+    format!("If the seller stays offline, your Bitcoin is refunded automatically: {count} until refund{at}.")
+}
+
+/// The line shown while the seller is offline after the Monero lock: that the Bitcoin is safe, that
+/// Outpost keeps trying, and how many blocks until the refund if the seller never returns.
+pub fn seller_unreachable_text(first: bool, attempts: u32, blocks_until_refund: Option<(u32, Option<u32>)>) -> String {
+    let safe = "Your Bitcoin is safe: the seller cannot take it without this signature.";
+    if first {
+        format!(
+            "The seller is not reachable right now, so your redeem signature can't be delivered yet. {safe} \
+             Outpost keeps trying without restarting the swap. {} Keep Outpost open.",
+            refund_sentence(blocks_until_refund)
+        )
+    } else {
+        format!(
+            "Still trying to reach the seller ({attempts} tries so far). {safe} {} Keep Outpost open.",
+            refund_sentence(blocks_until_refund)
+        )
+    }
+}
+
+#[cfg(test)]
+mod seller_unreachable_text_tests {
+    use super::*;
+
+    #[test]
+    fn the_refund_is_given_in_blocks() {
+        let blocks = blocks_until_refund(&ExpiredTimelocks::None { blocks_left: 26 }).unwrap();
+        let text = seller_unreachable_text(true, 1, Some((blocks, Some(927_424))));
+        assert!(text.contains("26 blocks until refund (at block 927450)."), "{text}");
+        assert!(text.contains("Your Bitcoin is safe"), "{text}");
+        assert!(!text.contains("hour") && !text.contains("minute"), "blocks, not times: {text}");
+        assert!(seller_unreachable_text(true, 1, Some((1, None))).contains("1 block until refund."));
+    }
+
+    #[test]
+    fn repeats_count_the_tries() {
+        let text = seller_unreachable_text(false, 12, Some((20, Some(927_430))));
+        assert!(text.starts_with("Still trying to reach the seller (12 tries so far)."), "{text}");
+        assert!(text.contains("20 blocks until refund (at block 927450)."), "{text}");
+    }
+
+    #[test]
+    fn an_unknown_count_falls_back_to_the_timelock() {
+        let blocks = blocks_until_refund(&ExpiredTimelocks::Cancel { blocks_left: 3 });
+        assert_eq!(blocks, None);
+        assert!(seller_unreachable_text(true, 1, None).contains("once the refund timelock opens"));
+    }
 }
 
 /// Persist the cancel path after the lock is no longer redeemable.
@@ -720,6 +1084,7 @@ pub async fn run_until_signature_sent(
     on_xmr_lock_confirmation: impl Fn(&str, u64),
     on_btc_lock_confirmed: impl FnOnce(),
     on_early_refund: impl FnOnce(),
+    on_seller_unreachable: &dyn Fn(String),
     bitcoin_wallet: &dyn bitcoin_wallet::BitcoinWallet,
     bitcoin_finality_confirmations: u32,
     monero_wallet_restore_blockheight: BlockHeight,
@@ -865,7 +1230,7 @@ pub async fn run_until_signature_sent(
     // ...and every witness node must also see the lock confirmed before the signature is revealed.
     witnesses_confirm_lock_for(monero_daemon, &state4, monero_finality_confirmations).await?;
 
-    send_redeem_encrypted_signature(store, swap_id, state4.clone(), handle).await?;
+    send_redeem_encrypted_signature(store, swap_id, state4.clone(), handle, bitcoin_wallet, on_seller_unreachable).await?;
 
     Ok(Some(state4))
 }
@@ -1302,10 +1667,8 @@ async fn publish_and_confirm_refund(
 ) -> Result<RefundOutcome> {
     let (txid, subscription, refund_type) =
         publish_refund(store, swap_id, state6, bitcoin_wallet).await?;
+    // The app logs the broadcast itself (on_refund_broadcast); a progress line here printed it twice.
     on_refund_broadcast(txid);
-    on_progress(&format!(
-        "Bitcoin refund transaction broadcast: {txid}; waiting for confirmation."
-    ));
     subscription.wait_until_confirmed_with(1u32).await?;
     finish_refund(store, swap_id, state6, bitcoin_wallet, refund_type, txid, on_progress).await
 }
@@ -1532,10 +1895,8 @@ pub async fn run_cancel_and_refund(
             match publish_cancel(store, swap_id, &state6, bitcoin_wallet).await {
                 Ok(txid) => {
                     cancel_published = true;
+                    // The app logs the broadcast itself (on_cancel_broadcast); a progress line here printed it twice.
                     on_cancel_broadcast(txid);
-                    on_progress(
-                        "Bitcoin refund timelock reached; cancel transaction broadcast; waiting for confirmation.",
-                    );
                 }
                 Err(error) if cancel_broadcast_is_retryable(&error) => {
                     cancel_attempts += 1;
@@ -2343,6 +2704,25 @@ mod witness_confirmation_tests {
             .unwrap_err();
         assert!(error.to_string().contains("b (3/10)"), "{error:#}");
         assert!(check(witnesses(vec![("a", None)]), false).await.is_err());
+    }
+
+    /// 2026-11-30, swap 9eb1d760: an offline seller is waited for in the signature step (these
+    /// errors), never by tearing the swap down; any other failure still ends the step as before.
+    #[test]
+    fn an_offline_seller_is_waited_for_and_other_errors_are_not() {
+        for unreachable in [
+            "encrypted signature not sent: no connection to the seller within 3 minutes",
+            "encrypted signature request failed: Failed to dial the requested peer",
+            "encrypted signature request failed: Timeout",
+            "encrypted signature request failed: Connection was closed",
+        ] {
+            assert!(super::seller_unreachable(&anyhow::anyhow!(unreachable)), "{unreachable}");
+        }
+        for other in ["Could not read the cancel timelock", "the seller rejected the signature", "database is locked"] {
+            assert!(!super::seller_unreachable(&anyhow::anyhow!(other)), "{other}");
+        }
+        assert!(super::seller_unreachable_text(true, 1, None).contains("refunded automatically"));
+        assert!(super::seller_unreachable_text(false, 2, Some((5, None))).starts_with("Still trying to reach the seller"));
     }
 
     /// Source check: the main path runs the witness check before the signature. The resume

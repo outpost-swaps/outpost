@@ -172,10 +172,15 @@ The seller also states the fee rate its swap transactions will be priced at. If 
 
 Accepting costs nothing extra if the swap succeeds, because the seller pays its own redeem fee out of its Bitcoin. Only a failed, refunded swap pays the higher rate, and the dialog shows roughly how much more (`~1858 sats` in the example) and the worst case for the longest refund path, in sats and as a share of your swap (for example `~4,440 sats (0.44% of this swap)`). A seller asking far less than the network needs is always refused.
 
+### Confirming the swap
+
+When setup has finished, Outpost shows the seller's final offer before anything is locked: the Bitcoin you lock and its network fee, the Monero you receive, the price compared with the one the swap started with, and the seller. A note under it says what a failed swap would refund (less any deposit the seller keeps). The window opens whichever page you are on. Choose **Lock BTC** (or press Enter) to go ahead, or **Cancel swap** (or press Escape, or close the window). The window closes by itself as cancelled after 2 minutes, because the seller only keeps its offer open for a few minutes. Cancelling costs nothing: nothing was locked, and your deposit stays in your swap wallet for the next swap. If the window cannot be shown, Outpost treats it as cancelled straight away and says so in the log.
+
 ### When a seller fails during setup
 
 Sellers are independent operators. Some are slow, briefly offline, or have a problem of their own, so a swap can stop during setup even though the seller was listed a minute ago. The swap panel says why:
 
+- **Couldn't reach the seller over Tor.** The seller didn't answer the quote request within 20 seconds. Outpost asks twice more over a new connection, then starts the swap again after 10 seconds, waiting longer each time. Usually a temporary Tor problem; if it keeps happening, try another seller.
 - **Seller had a problem on its side.** The seller's own price feed or wallet failed at that moment.
 - **Seller's offer didn't match its quote.** The seller quoted one price and offered another during setup. Outpost refuses it (see the price check above).
 - **The seller's price got worse after the swap started.** The fresh price was more than 2% higher than the one the swap started with. Outpost stops before anything is signed and shows both prices (see the price check above). Start again to see the current price, or pick another seller.
@@ -212,7 +217,7 @@ Upon confirmation of the Bitcoin lock transaction, your trading partner should l
 
 ## The Monero lock transaction
 
-Once the Monero lock transaction has been broadcast, your client watches for confirmations. The swap log and tracker report observed confirmation counts as the wallet checks them; counts may jump if multiple confirmations arrive between checks. Before that, your client asks other independent Monero nodes (witnesses, mainnet only) to confirm the lock exists and has reached the finality target; if they disagree or cannot be reached, it does not send the signature. This also applies when a swap is resumed between the Monero lock and the signature. This is skipped only when your Monero **Node Type** is **Personal node** (see [Settings](SETTINGS.md)). Once the configured Monero finality target is reached, your client sends a Bitcoin transaction signature to the peer so they can broadcast the Bitcoin redeem transaction.
+Once the Monero lock transaction has been broadcast, your client watches for confirmations. The swap log and tracker report observed confirmation counts as the wallet checks them; counts may jump if multiple confirmations arrive between checks. Before that, your client asks other independent Monero nodes (witnesses, mainnet only) to confirm the lock exists and has reached the finality target; if they disagree or cannot be reached, it does not send the signature. This also applies when a swap is resumed between the Monero lock and the signature. This is skipped only when your Monero **Node Type** is **Personal node** (see [Settings](SETTINGS.md)). Once the configured Monero finality target is reached, your client sends a Bitcoin transaction signature to the peer so they can broadcast the Bitcoin redeem transaction. Right before sending it, your client reads the Bitcoin cancel timelock again: if it has already expired, the signature is not sent and the swap goes on to cancel and refund (if the timelock cannot be read, the signature waits until it can).
 
 If the Monero lock transaction does not confirm, the protocol's Bitcoin timelocks govern when cancellation/refund can proceed. Keep the swap resumed and verify its state in History.
 
@@ -275,7 +280,7 @@ When the punish transaction is broadcast, the Bitcoin is sent to a wallet fully 
 
 ## Resume swap
 
-The app resumes unfinished swaps on its own: after an error once your Bitcoin may be locked, and every time you open and unlock it. You do not need to do anything but keep it open. The **History** tab lists every swap with its state, and a swap that is not running can also be resumed from there by clicking it.
+The app resumes unfinished swaps on its own: after an error once your Bitcoin may be locked, and every time you open and unlock it. You do not need to do anything but keep it open. One exception: if a swap stopped before its Bitcoin lock reached the network and you reopen the app more than a few minutes later, the seller has stopped waiting for it, so Outpost does not send it any more. When the lock was never sent, or no Bitcoin server has seen it, the swap is closed as aborted and your deposit stays in your swap wallet for the next swap; if the servers have seen the lock, or cannot say, the swap resumes as usual. A swap you cancelled at the confirmation window, or that timed out there, is listed as aborted and is not resumed: its Bitcoin was never locked. The **History** tab lists every swap with its state, and a swap that is not running can also be resumed from there by clicking it.
 
 ![The History tab: every swap with its state, and the ASB's own swap history](screenshots/history.png)
 

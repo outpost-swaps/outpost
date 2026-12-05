@@ -748,15 +748,13 @@ fn normalize_url(url: &str) -> Result<reqwest::Url> {
 /// while Tor's SOCKS listener rejects the request with HTTP 501.
 /// A remote daemon is only reached through Tor: with no proxy the client would connect
 /// directly and expose the user's address (protocol review #7; the Dojo, price and
-/// Electrum clients got the same rule in N-06). Loopback daemons, such as the local
-/// forwarder, need no proxy.
+/// Electrum clients got the same rule in N-06). Daemons on this machine (such as the local
+/// forwarder) or on the user's own network need no proxy.
 fn require_tor_for_remote_daemon(base_url: &reqwest::Url, proxy: Option<&str>) -> Result<()> {
+    // This machine or the user's own network (one rule for every client, see
+    // `bitcoin_wallet::tor_policy`): Tor refuses those addresses.
     let is_local = base_url.host_str().is_some_and(|host| {
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        host.eq_ignore_ascii_case("localhost")
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|address| address.is_loopback())
+        bitcoin_wallet::tor_policy::host_is_local(host.trim_start_matches('[').trim_end_matches(']'))
     });
     if is_local || proxy.is_some_and(|proxy| !proxy.trim().is_empty()) {
         return Ok(());
@@ -768,12 +766,10 @@ fn require_tor_for_remote_daemon(base_url: &reqwest::Url, proxy: Option<&str>) -
 }
 
 fn daemon_proxy(base_url: &reqwest::Url, proxy: &str) -> Result<Option<reqwest::Url>> {
+    // This machine or the user's own network (one rule for every client, see
+    // `bitcoin_wallet::tor_policy`): Tor refuses those addresses.
     let is_local = base_url.host_str().is_some_and(|host| {
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        host.eq_ignore_ascii_case("localhost")
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|address| address.is_loopback())
+        bitcoin_wallet::tor_policy::host_is_local(host.trim_start_matches('[').trim_end_matches(']'))
     });
     if is_local {
         return Ok(None);

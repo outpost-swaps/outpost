@@ -498,22 +498,17 @@ impl State0 {
             bail!(crate::common::SetupValidationError::InvalidDleqProof)
         }
 
-        // Alice's `fee_rate` carries her configured target estimate in sat/kvB
-        // (the ASB wallet's target is 1 on testnet and 3 on mainnet by default,
-        // and the value is the estimate multiplied by four). Derive the same
-        // estimate she uses for the lock-fee floor and apply the documented
-        // 1.25x lock buffer.
-        // This keeps Bob compatible with makers whose local Dojo estimate is
-        // higher than his own, without changing the wire protocol.
+        // The lock pays Bob's own fee, as in upstream 5.0.2. Until 2026-11-30 Outpost raised it to
+        // ceil(Alice's rate) x 1.25; the maker only checks that the lock pays at least half its own
+        // estimate, so that floor bought nothing but a higher fee. Alice's rate is logged so a
+        // refused lock can be explained.
         let alice_estimated_rate = ::bitcoin::FeeRate::from_sat_per_kwu(msg.fee_rate.0 / 4);
-        let buffered_alice_rate = ::bitcoin::FeeRate::from_sat_per_vb(
-            (alice_estimated_rate.to_sat_per_vb_ceil() as f64 * 1.25).ceil() as u64,
-        )
-        .context("Failed to compute Alice-derived lock fee rate")?;
-        let alice_lock_fee = buffered_alice_rate
-            .checked_mul_by_weight(TxLock::weight())
-            .context("Failed to compute Alice-derived lock fee")?;
-        let tx_lock_fee = self.tx_lock_fee.max(alice_lock_fee);
+        tracing::info!(
+            seller_sat_per_vb = alice_estimated_rate.to_sat_per_vb_ceil(),
+            lock_fee_sats = self.tx_lock_fee.to_sat(),
+            "V5_BOB_LOCK_FEE_VS_SELLER_RATE"
+        );
+        let tx_lock_fee = self.tx_lock_fee;
 
         let tx_lock = swap_core::bitcoin::TxLock::new(
             wallet,
@@ -626,7 +621,7 @@ impl State1 {
             self.cancel_refund_version,
         )?;
 
-        bitcoin::verify_sig(&self.A, &tx_cancel.digest(), &msg.tx_cancel_sig)
+        bitcoin::verify_sig_disallow_high_s(&self.A, &tx_cancel.digest(), &msg.tx_cancel_sig)
             .context("Couldn't verify Alice's signatures on TxCancel")?;
 
         // Depending on which signatures we get, verify and store them
@@ -677,7 +672,11 @@ impl State1 {
                     self.remaining_refund_timelock
                         .context("missing remaining_refund_timelock")?,
                 )?;
-                bitcoin::verify_sig(&self.A, &tx_reclaim.digest(), &tx_reclaim_sig)?;
+                bitcoin::verify_sig_disallow_high_s(
+                    &self.A,
+                    &tx_reclaim.digest(),
+                    &tx_reclaim_sig,
+                )?;
 
                 RefundSignatures::Partial {
                     tx_partial_refund_encsig,

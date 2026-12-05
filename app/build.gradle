@@ -43,13 +43,20 @@ dependencies {
     implementation 'com.fasterxml.jackson.core:jackson-databind:2.13.2'
     implementation 'io.reactivex.rxjava2:rxjava:2.2.15'
     implementation 'net.sourceforge.streamsupport:streamsupport:1.7.0'
+    // HelperTorHttp: the same Jetty client darkjar uses for Tor (SOCKS4a, host names resolved by Tor).
+    implementation 'org.eclipse.jetty:jetty-client:9.4.19.v20190610'
     implementation 'com.google.code.findbugs:jsr305:3.0.2'
     implementation 'io.github.mkpaz:atlantafx-base:2.0.1'
     // LifeHash: the small picture Ashigaru Desktop / Sparrow show for a wallet fingerprint, so an imported
     // wallet can be recognised at a glance. Pure local code (no network).
     implementation 'com.sparrowwallet:toucan:0.9.0'
 
-    implementation 'com.github.pokkst:netlayer:cc5bef37' // TODO
+    implementation('com.github.pokkst:netlayer:cc5bef37') { // TODO
+        // netlayer's own Tor jars (JitPack, Tor 0.4.8.9 from 2024) are replaced by jars built
+        // from the Tor Project's signed Tor Expert Bundle: scripts/prepare/tor/fetch-tor.sh.
+        exclude group: 'com.github.pokkst.tor-binary'
+    }
+    runtimeOnly fileTree(dir: 'tor-jars', include: '*.jar')
 //    implementation 'org.springframework.boot:spring-boot-starter-web:2.6.2' TODO: Re-add WP
 //    annotationProcessor "org.springframework.boot:spring-boot-configuration-processor:2.6.2"
     // qr code
@@ -74,6 +81,17 @@ javafx {
 application {
     mainClass = "swap.gui.Main"
 }
+
+// The app cannot run without Tor: refuse to package or start it when the Tor jars
+// (scripts/prepare/tor/fetch-tor.sh, run by the prepare scripts) are missing.
+def requireTorJars = {
+    def jars = file('tor-jars').listFiles()?.collect { it.name } ?: []
+    if (!jars.any { it ==~ /tor-binary-(macos|linux64|windows)\.jar/ } || !jars.contains('tor-binary-geoip.jar')) {
+        throw new GradleException("No Tor in app/tor-jars (found: ${jars}). Run scripts/prepare/tor/fetch-tor.sh <macos|linux64|windows> first.")
+    }
+}
+tasks.named('installDist') { doFirst { requireTorJars() } }
+tasks.named('run') { doFirst { requireTorJars() } }
 
 // macOS shows the Java default in the dock when the app is started with `gradlew run` (start.sh).
 // A packaged app takes its icon from the app bundle instead.

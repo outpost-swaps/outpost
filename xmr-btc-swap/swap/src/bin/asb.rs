@@ -34,7 +34,6 @@ use swap::asb::{
     cancel, punish, redeem, refund, safely_abort, EventLoop, Finality, FixedRate, KrakenRate,
     RateSource,
 };
-use swap::common::check_latest_version;
 use swap::database::{open_db_with_cipher, StateCipher};
 use swap::network::rendezvous::XmrBtcNamespace;
 use swap::network::swarm;
@@ -143,12 +142,6 @@ async fn main() -> Result<()> {
         format!("127.0.0.1:{}", tor_port)
     };
     tracing::info!(%proxy_string, direct_regtest, "Using SOCKS5 proxy at");
-
-    if !direct_regtest {
-        if let Err(e) = check_latest_version(env!("CARGO_PKG_VERSION"), tor_port).await {
-            eprintln!("{}", e);
-        }
-    }
 
     match cmd {
         Command::Start { resume_only, .. } => {

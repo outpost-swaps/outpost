@@ -180,7 +180,8 @@ pub fn sanity_check_transaction_fee_floor(
 }
 
 /// Local acceptance limits, derived without capping the agreed fee schedule.
-/// The lower limit is half our estimate, but never below [`bitcoin::SwapFeeRate::MIN`].
+/// The lower limit is one quarter of our estimate, but never below [`bitcoin::SwapFeeRate::MIN`]
+/// (Eigenwallet 5.0.6, #1300: two estimators often disagree, and half failed setups that were fine).
 pub fn swap_fee_limits(
     rate: bitcoin::SwapFeeRate,
     amount: bitcoin::Amount,
@@ -188,11 +189,116 @@ pub fn swap_fee_limits(
     use anyhow::Context;
     anyhow::ensure!(rate.0 > 0, "Local fee estimate must be positive");
     Ok(bitcoin::SwapFeeLimits {
-        min_rate: bitcoin::SwapFeeRate((rate.0 / 2 + rate.0 % 2).max(bitcoin::SwapFeeRate::MIN.0)),
+        min_rate: bitcoin::SwapFeeRate(rate.0.div_ceil(4).max(bitcoin::SwapFeeRate::MIN.0)),
         max_rate: bitcoin::SwapFeeRate(rate.0.checked_mul(3).context("Fee rate limit overflow")?),
         max_path_fee: bitcoin_wallet::MAX_ABSOLUTE_TX_FEE
             .min(bitcoin::Amount::from_sat(amount.to_sat() / 3)),
     })
+}
+
+/// The part of a swap of `swap_amount` that goes into the anti-spam deposit if the taker
+/// refunds. ZERO means a full refund, without a deposit output. Ported from Eigenwallet
+/// 818608e98 (#1251).
+pub fn anti_spam_deposit(
+    ratio: rust_decimal::Decimal,
+    swap_amount: bitcoin::Amount,
+) -> Result<bitcoin::Amount> {
+    if ratio == rust_decimal::Decimal::ZERO {
+        return Ok(bitcoin::Amount::ZERO);
+    }
+    let deposit: u64 = rust_decimal::Decimal::from(swap_amount.to_sat())
+        .checked_mul(ratio)
+        .context("Decimal overflow when the anti-spam deposit is calculated")?
+        .floor()
+        .try_into()
+        .context("The anti-spam deposit does not fit in u64")?;
+    anyhow::ensure!(deposit > 0, "Positive anti-spam deposit rounds down to zero");
+    Ok(bitcoin::Amount::from_sat(deposit))
+}
+
+/// How near [`minimum_swap_amount`] gets to the boundary. The dust limit of the taker's
+/// refund address, which a quote does not know, is worth a few hundred satoshi on its own,
+/// so an exact answer would be false precision.
+pub const MINIMUM_SWAP_AMOUNT_TOLERANCE: bitcoin::Amount = bitcoin::Amount::from_sat(100);
+
+/// The smallest amount in `amounts` that setup accepts for `ratio` and `rate`, or None if
+/// setup accepts none of them (Eigenwallet 818608e98, #1251).
+///
+/// Setup pays for its spending paths out of the swap amount (at most a third of it, see
+/// [`swap_fee_limits`]) and withholds any anti-spam deposit from the refund. The fees of the
+/// presigned transactions do not change with the amount, so a small swap cannot pay for its
+/// refund path when fees are high, and setup rejects it. A quote that offers such an amount
+/// as its minimum would fail every buyer who takes it. Every check only gets easier as the
+/// amount grows, so a binary search finds the smallest accepted amount.
+pub fn minimum_swap_amount(
+    amounts: std::ops::RangeInclusive<bitcoin::Amount>,
+    ratio: rust_decimal::Decimal,
+    rate: bitcoin::SwapFeeRate,
+    redeem_multiplier: bitcoin::RedeemFeeMultiplier,
+    network: bitcoin::Network,
+) -> Option<bitcoin::Amount> {
+    if amounts.is_empty() {
+        return None;
+    }
+    let accepts = |amount| setup_accepts_worst_case(amount, ratio, rate, redeem_multiplier, network);
+    let (mut smallest, mut largest) = (*amounts.start(), *amounts.end());
+    if accepts(smallest).is_ok() {
+        return Some(smallest);
+    }
+    if accepts(largest).is_err() {
+        return None;
+    }
+    while largest.to_sat() - smallest.to_sat() > MINIMUM_SWAP_AMOUNT_TOLERANCE.to_sat() {
+        let middle = bitcoin::Amount::from_sat(smallest.to_sat() + (largest.to_sat() - smallest.to_sat()) / 2);
+        if accepts(middle).is_ok() {
+            largest = middle;
+        } else {
+            smallest = middle + bitcoin::Amount::ONE_SAT;
+        }
+    }
+    Some(largest)
+}
+
+/// Whether setup accepts a swap of `amount`, for the output scripts that need the largest
+/// fees and the largest dust limit (a P2WSH output and a P2PKH refund address): the same
+/// calculation setup makes, with placeholder keys and addresses.
+fn setup_accepts_worst_case(
+    amount: bitcoin::Amount,
+    ratio: rust_decimal::Decimal,
+    rate: bitcoin::SwapFeeRate,
+    redeem_multiplier: bitcoin::RedeemFeeMultiplier,
+    network: bitcoin::Network,
+) -> Result<()> {
+    use ::bitcoin::hashes::Hash;
+    let largest_output = bitcoin::Address::from_script(
+        &::bitcoin::ScriptBuf::new_p2wsh(&::bitcoin::WScriptHash::all_zeros()),
+        network,
+    )
+    .context("Failed to build a placeholder P2WSH address")?;
+    let largest_dust = bitcoin::Address::from_script(
+        &::bitcoin::ScriptBuf::new_p2pkh(&::bitcoin::PubkeyHash::all_zeros()),
+        network,
+    )
+    .context("Failed to build a placeholder P2PKH address")?;
+    let deposit = anti_spam_deposit(ratio, amount)?;
+    let limits = swap_fee_limits(rate, amount)?;
+    for refund_address in [&largest_output, &largest_dust] {
+        calculate_swap_fees(
+            bitcoin::SwapFeeInputs {
+                a: bitcoin::PublicKey::random(),
+                b: bitcoin::PublicKey::random(),
+                redeem_address: &largest_output,
+                refund_address,
+                punish_address: &largest_output,
+                lock_amount: amount,
+                deposit,
+                redeem_multiplier,
+            },
+            rate,
+            limits,
+        )?;
+    }
+    Ok(())
 }
 
 pub fn calculate_swap_fees(
@@ -508,5 +614,75 @@ mod tests {
         let mut bytes = scalar.to_bytes();
         bytes[31] &= 0b0000_1111;
         curve25519_dalek_ng::scalar::Scalar::from_bytes_mod_order(bytes)
+    }
+}
+
+#[cfg(test)]
+mod minimum_swap_amount_tests {
+    use super::*;
+
+    fn accepts(amount: u64, ratio: rust_decimal::Decimal, rate: u64) -> Result<()> {
+        setup_accepts_worst_case(
+            bitcoin::Amount::from_sat(amount),
+            ratio,
+            bitcoin::SwapFeeRate(rate),
+            bitcoin::RedeemFeeMultiplier::try_from(200).unwrap(),
+            bitcoin::Network::Regtest,
+        )
+    }
+
+    fn smallest_accepted(ratio: rust_decimal::Decimal, rate: u64) -> Option<bitcoin::Amount> {
+        minimum_swap_amount(
+            bitcoin::Amount::ONE_SAT..=bitcoin::Amount::MAX_MONEY,
+            ratio,
+            bitcoin::SwapFeeRate(rate),
+            bitcoin::RedeemFeeMultiplier::try_from(200).unwrap(),
+            bitcoin::Network::Regtest,
+        )
+    }
+
+    /// The quote offers this amount, so setup must accept it; one tolerance less must fail.
+    #[test]
+    fn the_minimum_is_the_smallest_amount_setup_accepts() {
+        let tolerance = MINIMUM_SWAP_AMOUNT_TOLERANCE.to_sat();
+        for ratio in ["0", "0.001", "0.01"] {
+            let ratio: rust_decimal::Decimal = ratio.parse().unwrap();
+            for rate in [1_000, 2_500, 10_000, 50_000, 100_000] {
+                let minimum = smallest_accepted(ratio, rate).unwrap().to_sat();
+                accepts(minimum, ratio, rate).unwrap_or_else(|error| {
+                    panic!("setup rejects {} sat at ratio {} and {} sat/kvB: {:#}", minimum, ratio, rate, error)
+                });
+                assert!(accepts(minimum - tolerance - 1, ratio, rate).is_err(), "{} {} {}", minimum, ratio, rate);
+                for larger in [minimum + 1, minimum * 2, minimum * 100] {
+                    accepts(larger, ratio, rate).unwrap();
+                }
+            }
+        }
+    }
+
+    /// Outpost's own sellers ask no deposit and trade from 0.0005 BTC: at a normal fee rate the
+    /// configured minimum is kept, at a high one it is raised.
+    #[test]
+    fn outpost_sellers_keep_their_minimum_unless_fees_are_high() {
+        let zero = rust_decimal::Decimal::ZERO;
+        let configured = bitcoin::Amount::from_sat(50_000)..=bitcoin::Amount::from_sat(10_000_000);
+        let multiplier = bitcoin::RedeemFeeMultiplier::try_from(200).unwrap();
+        let low = minimum_swap_amount(configured.clone(), zero, bitcoin::SwapFeeRate(5_000), multiplier, bitcoin::Network::Regtest);
+        assert_eq!(low, Some(bitcoin::Amount::from_sat(50_000)), "5 sat/vB keeps the configured minimum");
+        let high = minimum_swap_amount(configured, zero, bitcoin::SwapFeeRate(150_000), multiplier, bitcoin::Network::Regtest).unwrap();
+        assert!(high > bitcoin::Amount::from_sat(50_000), "150 sat/vB raises the minimum, got {}", high);
+        assert!(accepts(high.to_sat(), zero, 150_000).is_ok());
+        assert!(accepts(50_000, zero, 150_000).is_err(), "the configured minimum really fails setup at 150 sat/vB");
+    }
+
+    #[test]
+    fn nothing_is_offered_when_no_amount_can_pay_for_the_refund_path() {
+        assert_eq!(smallest_accepted("0.01".parse().unwrap(), 1_000_000), None);
+        let tiny = bitcoin::Amount::from_sat(1_000)..=bitcoin::Amount::from_sat(2_000);
+        assert_eq!(
+            minimum_swap_amount(tiny, rust_decimal::Decimal::ZERO, bitcoin::SwapFeeRate(10_000),
+                bitcoin::RedeemFeeMultiplier::try_from(200).unwrap(), bitcoin::Network::Regtest),
+            None
+        );
     }
 }

@@ -79,13 +79,13 @@ public class PopupConfirmWithdraw {
         int vbytes = plan.vbytes();
         long totalSats = plan.amount.getValue() + plan.fee.getValue();
 
-        amountHeadline.setText(plan.amount.toPlainString() + " BTC");
+        amountHeadline.setText(swap.wallet.SwapsWallet.toBtcString(plan.amount) + " BTC");
         destinationHeadline.setText("to " + plan.destination);
         destinationHeadline.setTooltip(new Tooltip(plan.destination.toString()));
 
         fromValue.setText(accountLabel(plan.sourceWallet));
-        feeValue.setText(plan.fee.toPlainString() + " BTC");
-        totalValue.setText(Coin.valueOf(totalSats).toPlainString() + " BTC");
+        feeValue.setText(swap.wallet.SwapsWallet.toBtcString(plan.fee) + " BTC");
+        totalValue.setText(swap.wallet.SwapsWallet.toBtcString(Coin.valueOf(totalSats)) + " BTC");
         rateValue.setText(feeRate + " sat/vB (" + vbytes + " vB)");
         detailsPane.setText(String.format("Transaction details  (%d input%s → %s output%s)",
                 plan.inputs.size(), plan.inputs.size() == 1 ? "" : "s",
@@ -109,25 +109,25 @@ public class PopupConfirmWithdraw {
             sumIn += utxo.value;
             sb.append("  ")
               .append(pad(utxo.addr != null ? utxo.addr : "?", addrWidth))
-              .append(pad(Coin.valueOf(utxo.value).toPlainString() + " BTC", 16))
+              .append(pad(swap.wallet.SwapsWallet.toBtcString(Coin.valueOf(utxo.value)) + " BTC", 16))
               .append(shorten(utxo.tx_hash)).append(':').append(utxo.tx_output_n)
               .append('\n');
         }
         // Separate the UTXO list from its totals, and the totals from the outputs.
         sb.append('\n');
         sb.append("  ").append(pad("in", addrWidth))
-          .append(Coin.valueOf(sumIn).toPlainString()).append(" BTC\n");
-        sb.append("  ").append(pad("fee", addrWidth)).append(pad(plan.fee.toPlainString() + " BTC", 16))
+          .append(swap.wallet.SwapsWallet.toBtcString(Coin.valueOf(sumIn))).append(" BTC\n");
+        sb.append("  ").append(pad("fee", addrWidth)).append(pad(swap.wallet.SwapsWallet.toBtcString(plan.fee) + " BTC", 16))
           .append(feeRate).append(" sat/vB (").append(vbytes).append(" vB)\n");
         sb.append("  ").append(pad("total", addrWidth))
-          .append(Coin.valueOf(totalSats).toPlainString()).append(" BTC\n\n");
+          .append(swap.wallet.SwapsWallet.toBtcString(Coin.valueOf(totalSats))).append(" BTC\n\n");
 
         sb.append(String.format("outputs %d%n", plan.changeAddress != null ? 2 : 1));
         sb.append("  ").append(pad(plan.destination.toString(), addrWidth))
-          .append(pad(plan.amount.toPlainString() + " BTC", 16)).append("destination\n");
+          .append(pad(swap.wallet.SwapsWallet.toBtcString(plan.amount) + " BTC", 16)).append("destination\n");
         if (plan.changeAddress != null) {
             sb.append("  ").append(pad(plan.changeAddress.toString(), addrWidth))
-              .append(pad(plan.change.toPlainString() + " BTC", 16)).append("change\n");
+              .append(pad(swap.wallet.SwapsWallet.toBtcString(plan.change) + " BTC", 16)).append("change\n");
         }
         txStructure.setText(sb.toString());
 

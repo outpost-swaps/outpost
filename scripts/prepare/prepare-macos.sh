@@ -3,6 +3,11 @@ set -eu
 
 cd "$(dirname "$0")/../.."
 
+# Tor, from the Tor Project's signed Tor Expert Bundle (pinned hash + signature check).
+# Outside the build servers the download goes through the local Tor (or a filled cache).
+if [ "${CI:-}" != "true" ]; then TOR_FETCH_SOCKS="${TOR_FETCH_SOCKS:-127.0.0.1:9050}"; export TOR_FETCH_SOCKS; fi
+bash scripts/prepare/tor/fetch-tor.sh macos
+
 # The pinned libz-sys fallback bundles an old zlib that does not compile against
 # recent macOS SDK headers. Prefer Homebrew's maintained zlib with pkg-config.
 if ! pkg-config --exists zlib; then

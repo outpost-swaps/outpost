@@ -103,19 +103,17 @@ pub(crate) async fn resume(
         return;
     }
 
-    if matches!(
-        state,
-        BobV5::Started { .. } | BobV5::ExecutionSetupDone { .. }
-    ) {
-        util::on_swap_error(
+    if never_reached_the_lock(&state) {
+        // Nothing was signed or locked (the lock transaction is signed and stored as
+        // BtcLockReadyToPublish before it is published), so there is nothing to resume. Reported as
+        // safely aborted, not as an error: a swap whose lock confirmation was declined or timed out
+        // stays in ExecutionSetupDone, and resuming it showed "Swap failed - Unexpected swap error"
+        // at the next start (2026-11-27).
+        util::print_swap_log_ln(
             &env,
-            SwapError {
-                swap_id,
-                error_type: ErrorType::UnknownError,
-                error_message: "This protocol-5 swap never reached the Bitcoin lock; start a new swap instead of resuming setup.".to_string(),
-                fatal: true,
-            },
+            "This swap stopped before any Bitcoin was locked, so there is nothing to resume.".to_string(),
         );
+        util::call_basic_listener_method(&env, swap_id, util::ON_SWAP_SAFELY_ABORTED_METHOD);
         return;
     }
 
@@ -382,7 +380,47 @@ pub(crate) async fn resume(
     let cancel_already_published = matches!(&state, BobV5::BtcCancelPublished(_));
     let state4 = match state {
         BobV5::BtcLockReadyToPublish { state3, monero_wallet_restore_blockheight: persisted_height, .. } => {
+            // A lock past its deadline that nobody can have is not republished: the seller
+            // stopped waiting long ago, so it would only tie up the BTC until cancel.
+            loop {
+                match bob::close_late_lock(&*database, swap_uuid, &**bitcoin_wallet, bob::now_unix()).await {
+                    Ok(bob::LateLockAction::Closed) => {
+                        event_loop_task.abort();
+                        util::call_basic_listener_method(
+                            &env,
+                            swap_id.clone(),
+                            util::ON_SWAP_SAFELY_ABORTED_METHOD,
+                        );
+                        return;
+                    }
+                    Ok(bob::LateLockAction::Resume) => break,
+                    Ok(bob::LateLockAction::CheckAgainIn(secs)) => {
+                        // Inside the grace period: the lock is not sent again; ask again later.
+                        if !util::get_running_swap(&env) {
+                            event_loop_task.abort();
+                            return;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(secs.clamp(5, 60))).await;
+                    }
+                    Err(error) => {
+                        // Skipping the swap could orphan a public lock and its refund, so a swap
+                        // that cannot be judged goes on as before (a late lock that the servers
+                        // cannot confirm is still not sent again: see `publish_lock_with`).
+                        tracing::warn!(%swap_id, "Could not tell whether a late Bitcoin lock was published, so the swap resumes: {error:#}");
+                        break;
+                    }
+                }
+            }
             if let Err(error) = bob::publish_lock(&*database, swap_uuid, &bitcoin_wallet).await {
+                if error.is::<bob::LockTooLate>() {
+                    event_loop_task.abort();
+                    util::call_basic_listener_method(
+                        &env,
+                        swap_id.clone(),
+                        util::ON_SWAP_SAFELY_ABORTED_METHOD,
+                    );
+                    return;
+                }
                 crate::util::report_post_lock_error(
                     &env,
                     &swap_id,
@@ -476,16 +514,25 @@ pub(crate) async fn resume(
                 swap_uuid,
                 state4.clone(),
                 &handle,
+                &**bitcoin_wallet,
+                &|line: String| util::print_swap_log_ln(&env, line),
             )
             .await
             {
-                crate::util::report_post_lock_error(
-                    &env,
-                    &swap_id,
-                    format!("Failed to resend redeem signature: {error}"),
-                );
-                event_loop_task.abort();
-                return;
+                if error.is::<bob::SignatureTooLate>() {
+                    // Not sent: watching the chain below finds the open cancel timelock
+                    // and cancels and refunds.
+                    tracing::warn!(%swap_id, "{error}");
+                    util::print_swap_log_ln(&env, error.to_string());
+                } else {
+                    crate::util::report_post_lock_error(
+                        &env,
+                        &swap_id,
+                        format!("Failed to resend redeem signature: {error}"),
+                    );
+                    event_loop_task.abort();
+                    return;
+                }
             }
             Some(state4)
         }
@@ -569,16 +616,25 @@ pub(crate) async fn resume(
                         swap_uuid,
                         state4.clone(),
                         &handle,
+                        &**bitcoin_wallet,
+                        &|line: String| util::print_swap_log_ln(&env, line),
                     )
                     .await
                     {
-                        crate::util::report_post_lock_error(
-                            &env,
-                            &swap_id,
-                            format!("Failed to resend redeem signature: {error}"),
-                        );
-                        event_loop_task.abort();
-                        return;
+                        if error.is::<bob::SignatureTooLate>() {
+                            // Not sent: watching the chain below finds the open cancel
+                            // timelock and cancels and refunds.
+                            tracing::warn!(%swap_id, "{error}");
+                            util::print_swap_log_ln(&env, error.to_string());
+                        } else {
+                            crate::util::report_post_lock_error(
+                                &env,
+                                &swap_id,
+                                format!("Failed to resend redeem signature: {error}"),
+                            );
+                            event_loop_task.abort();
+                            return;
+                        }
                     }
                     Some(state4)
                 }
@@ -794,6 +850,11 @@ async fn read_daemon_tip(daemon: Option<&swap::monero::ng::Daemon>) -> Option<u6
     }
 }
 
+/// A v5 swap saved before its Bitcoin lock was signed: setup started or finished, never committed.
+pub(crate) fn never_reached_the_lock(state: &BobV5) -> bool {
+    matches!(state, BobV5::Started { .. } | BobV5::ExecutionSetupDone { .. })
+}
+
 #[cfg(test)]
 mod restore_height_tests {
     use super::{plan_resume_restore_height, resume_restore_height};
@@ -972,6 +1033,7 @@ async fn resume_to_signature(
                     format!("Alice's Bitcoin early refund was seen for swap {swap_id}; waiting for confirmation."),
                 );
             },
+            &|line: String| util::print_swap_log_ln(env, line),
             &**bitcoin_wallet,
             bitcoin_finality_confirmations,
             BlockHeight {
@@ -1304,3 +1366,57 @@ mod witness_check_tests {
     }
 }
 
+#[cfg(test)]
+mod signature_too_late_tests {
+    /// Audit M-3: in both resume arms a signature refused as too late does not end the resume
+    /// (it falls through to watching the chain, which cancels and refunds), while any other
+    /// failure is still reported (source check: needs the JVM to run).
+    #[test]
+    fn every_resume_arm_falls_through_when_the_signature_is_too_late() {
+        let resume = include_str!("resume_v5.rs");
+        let resume = &resume[..resume.find("mod witness_check_tests").unwrap()];
+        let sends: Vec<usize> = resume
+            .match_indices("bob::send_redeem_encrypted_signature(")
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(sends.len(), 2);
+        for send in sends {
+            let arm = &resume[send..];
+            let arm = &arm[..arm.find("Some(state4)").unwrap()];
+            assert!(arm.contains("&**bitcoin_wallet"), "the arm passes the wallet for the timelock check");
+            let too_late = arm.find("error.is::<bob::SignatureTooLate>()").expect("the arm handles a too-late signature");
+            let other = arm.find("} else {").expect("other failures are handled separately");
+            let returns = arm.find("return;").expect("other failures still end the resume");
+            assert!(too_late < other && other < returns, "only failures other than 'too late' end the resume");
+        }
+    }
+}
+
+#[cfg(test)]
+mod never_locked_tests {
+    /// A swap that never reached the Bitcoin lock ends as safely aborted on resume, never as an error
+    /// (a declined or timed-out lock confirmation showed "Swap failed - Unexpected swap error").
+    #[test]
+    fn a_swap_that_never_locked_is_safely_aborted_on_resume() {
+        let source = include_str!("resume_v5.rs");
+        let start = source.find("if never_reached_the_lock(&state) {").expect("the check");
+        let branch = &source[start..start + source[start..].find("        return;\n    }").unwrap()];
+        assert!(branch.contains("ON_SWAP_SAFELY_ABORTED_METHOD"), "{branch}");
+        assert!(!branch.contains("on_swap_error"), "{branch}");
+        let check = &source[source.find("pub(crate) fn never_reached_the_lock").unwrap()..];
+        let check = &check[..check.find("\n}").unwrap()];
+        assert!(check.contains("BobV5::Started") && check.contains("BobV5::ExecutionSetupDone"), "{check}");
+        assert!(!check.contains("BtcLockReadyToPublish"), "a signed lock is never treated as unlocked");
+    }
+
+    /// History does not offer such a swap to the start-up auto-resume.
+    #[test]
+    fn history_reports_a_swap_whose_lock_was_never_signed_as_safely_aborted() {
+        let history = include_str!("get_history.rs");
+        let line = history
+            .lines()
+            .find(|line| line.contains("BobV5::ExecutionSetupDone { .. } =>"))
+            .expect("the mapping");
+        assert!(line.contains("\"SAFELY_ABORTED\""), "{line}");
+    }
+}
